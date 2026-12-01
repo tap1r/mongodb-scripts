@@ -12,7 +12,7 @@ Status is implied by section: **planned** unless marked later / hardening.
 - **mongosh scripting guide.** Living notes for the `--file` rewriter, async IIFEs, result-field parentheses, shell vs driver `toArray()`, `sleep()` vs `await` delays, `--eval` `var` options, JSONC overlays, and CLI vs `load()`. Extend when a script hits a new shell quirk.
 - **Required context.** A script header `Roadmap: … (required context)` means this file is an input to edits of that script. Open the matching [By script](#by-script) section before changing it. The tag is not a version pin.
 - **`MiniHud` / `mapPool`.** Shipped in `mdblib.js` **v0.17.0** (`process.stdout.write('\\r')`, never `console.log`). **dbstats P1** (v0.14.3) is the first consumer: catalog-first `N`, then a global `$collStats` in-flight cap drives a TTY mini-HUD (`done/total`, in-flight/queued, optional ETA); `onDatabase` still rolls each DB when its collections complete. Shared emit rules: TTY progress only; silent in json / html / redirected mode — never `\\r` bars in piped logs. Finite walks (dbstats) may show % / ETA; long-running AIMD tools (niceDeleteMany) stay congestion-only. Clear the HUD before the tabular report.
-- **Topology fan-out.** `discovery.js` **v0.3.0** walks each data member directly and returns that member's dbstats contract (serial, secondaries first). `autoCompact` and WT vitals still wait on a later profile. A direct connection to one member still works.
+- **Topology fan-out.** `discovery.js` **v0.3.1** walks each data member directly (serial, secondaries first). The example job is `memberHello.js` **v0.1.0**, a hello identity on that member. `autoCompact` and a dbstats measurement profile still wait. A direct connection to one member still works.
 - **Legacy mongo shell retirement.** Dual-shell tree archived **2026-09-01** at [`legacy/mongo-shell/src/`](legacy/mongo-shell/src/) (tag `legacy-mongo-shell` on `c78904f`). Live `src/` is **mongosh-only** after the [strip pass](#3-after-the-cut--strip-and-streamline). Current library: **`mdblib.js` v1.5.0**.
 - **Distribution (TABLED).** npm consumption model and active upgrades via `fetch()` — see [Script consumption](#script-consumption-unify-standalone-vs-modular). Live path stays `mongosh --file` + `load()`. Do not re-propose as the next leftover.
 
@@ -45,7 +45,7 @@ Reach a **good-enough** dual-shell snapshot. The bar can be arbitrary, but it sh
 | **`indexCacheUtil.js`** | **v0.1.5** (mongosh-only) | Not dual-shell (`async` IIFE, `Promise.allSettled`). `$collStats` index cache bytes vs WT `serverStatus` cache. Do not top-level-await. Further work (sharding, `runCommand`, admin/config/local scope) is **mongosh-line**. The live line shipped the pool, `$listCatalog`, and the bracketed cache sample in **v1.0.0**, and the per-index lines, collection-btree bytes, and non-page-image gap in **v1.1.0**. **v1.2.0** includes `admin` / `config` / `local` and `system.*` / `replset.*` where authz allows. Header documents this freeze. |
 | **`connStats.js`** | **v0.1.14** (mongosh-only) | `$currentOp` pool stats with inprog fallback (`allUsers: false`). IPv6-bracket client parse. Live **v0.2.15** reads this member from `rs.status()`. v0.2.14 tags rows `cluster`, `fabric`, or `client`. Cluster is native sharding and replication. Fabric is an in-deployment service such as mongot, or a non-interactive client on this process's own addresses. Spark, Kafka, and the database tools stay named classes and are tagged `client`. v0.2.13 classified those products as internal. v0.2.12 classifies `MongoDB Shell` as an application client. v0.2.11 tags each row `client` or `internal`, splits internal egress by class, treats the `srvatlas.sh` probe users (`__system@local`, `mms-automation@admin`) as an internal system, splits a user-rule internal pool by application name, retries `$currentOp` without an option the server rejects by name, and counts `sockets`, `channels`, and `streams` separately. Further work (`whatsmyuri`, mongos `targetAllNodes`) is **mongosh-line**. Header documents this freeze. |
 | **`mdblib.js`** | **v0.15.10** | Dual-shell library snapshot. `fCV()` → `serverVer()` on Atlas M0/Flex is **by design** (`getParameter` FCV restricted; Atlas not on a lagging FCV). `slaveOk()` mongosh path can `setReadPref` (callers use per-command RP). `shellVer`/`serverVer` `+"x.y"` (2.10 ≡ 2.1) stays. Further work (`for(db)`, MetaStats, integer version parse) is **mongosh-line**. Header documents this freeze. |
-| **`discovery.js`** | **v0.2.1** (mongosh-only) | Not dual-shell (`async` IIFE, named capture groups). Topology fan-out stub at the freeze; cmd profiles were TBA on that line. Do not top-level-await. Do not strip `(?<setName>)` for mongo. Live **v0.3.0** runs a serial direct dbstats profile (secondaries first). Further work (standalone/LB/arbiters, pool/jitter, primary-vs-secondary targeting, autoCompact profile) is **mongosh-line**. Header documents this freeze. |
+| **`discovery.js`** | **v0.2.1** (mongosh-only) | Not dual-shell (`async` IIFE, named capture groups). Topology fan-out stub at the freeze; cmd profiles were TBA on that line. Do not top-level-await. Do not strip `(?<setName>)` for mongo. Live **v0.3.1** runs a serial direct member walk (secondaries first). The example job is `memberHello.js`. Further work (standalone/LB/arbiters, pool/jitter, primary-vs-secondary targeting, autoCompact profile) is **mongosh-line**. Header documents this freeze. |
 | **`niceDeleteMany.js`** | **v0.4.11** (mongosh-only) | Not dual-shell (`async` IIFE, `?.`). `--eval var` overlay (`typeof` probes; no in-file `const dbName`). Per-command RP (no `setReadPref`). Further work (per-shard WT via discovery) is **mongosh-line**. Header documents this freeze. |
 | **`congestionMonitor.js`** | **v0.2.13** (mongosh-only) | Not dual-shell (`async` IIFE, `sleep` poll). Known: `.finally(process.stdout.write(…))` runs immediately — **freeze as-is** (wontfix on this line). Further work (sharding, v8 execution control, `bytes_dirty_intl`/`leaf`) is **mongosh-line**. Header documents this freeze. |
 | **`batchUpdater.js`** | **v0.1.6** (mongosh-only) | In-file `const dbName`/`collName` (not an `--eval` overlay). Known invalid `$expr` / `endValue === null` — **freeze as-is**. Further work (query `$type`, `--eval var`) is **mongosh-line**. Header documents this freeze. |
@@ -98,7 +98,8 @@ No further dual-shell feature work on the archived line. Operators who still hav
 | `killAgedSessions.js` | 0.2.2 | **0.2.3** |
 | `ctxDemo.js` | 0.1.0 | **0.2.2** |
 | `schema-import.js` | 0.1.8 | **0.2.2** |
-| `discovery.js` | 0.2.1 | **0.3.0** |
+| `discovery.js` | 0.2.1 | **0.3.1** |
+| `memberHello.js` | — | **0.1.0** |
 | `explainHisto.js` | 0.1.4 | **0.1.5** |
 | `rtt.js` | 0.3.0 | **0.3.3** |
 | `compact.js` | 0.2.15 | **removed** (archive only) |
@@ -397,7 +398,7 @@ Later (not this IIFE): point `compact` / `_id` rebuild at a single dbstats “co
 
 ### `discovery.js`
 
-**Live: v0.3.0.** **Legacy archive line: v0.2.1** (mongosh-only; still the demarked snapshot for the whole-tree freeze — see [Legacy mongo shell retirement](#legacy-mongo-shell-retirement) §1). Do not top-level-await. Do not strip named capture groups for legacy mongo. Post-freeze feature work proceeds on the mongosh line only. Header tags this file as requiring this roadmap.
+**Live: v0.3.1.** **Legacy archive line: v0.2.1** (mongosh-only; still the demarked snapshot for the whole-tree freeze — see [Legacy mongo shell retirement](#legacy-mongo-shell-retirement) §1). Do not top-level-await. Do not strip named capture groups for legacy mongo. Post-freeze feature work proceeds on the mongosh line only. Header tags this file as requiring this roadmap.
 
 **0.2.2:** a multi-host parent URI is parsed from the first host. `URL()` rejects comma-separated hosts. Child userinfo is re-encoded.
 
@@ -407,13 +408,19 @@ Later (not this IIFE): point `compact` / `_id` rebuild at a single dbstats “co
 
 **0.3.0:** `main()` walks `topology.members` one host at a time, direct (`directConnection=true`), secondaries and hidden members before the primary. Seed-list arbiters are skipped. Each host `await load()`s `dbstats.js` in module mode (`output.format` is not `json`, `topology.discover` is false) so the member does not print a table and does not fan out again. mongosh `load()` returns true; the contract is `__dbstatsLastContract` (dbstats 1.2.22). The member result is `{ ok, host, role, name, payload, warnings, error }`. `hello().me` different from the pinned host is a warning. A pinned secondary or hidden member whose hello is writable primary is a warning. The shell `db` and `sessionSnapshot` are restored after each member. mongos and CSRS are not measurement targets.
 
-**Apply (shell):** parent URIs stay `db.getMongo().getURI()` (already; do not switch to `mongo._uri`). WHATWG `URL` rejects comma-separated hosts: parse userinfo and query from the first host, and re-encode userinfo. Do not send awaitable `hello` (`maxAwaitTimeMS` / `topologyVersion`). A per-host job is `await load()` of a script whose argv test says it is not the CLI file (`dbstats.js` is the pattern), not a scraped banner.
+**0.3.1:** The example job is `memberHello.js` v0.1.0. Each host `await load()`s that file. The payload is the connected member's hello identity (`me`, `setName`, `msg`, `isWritablePrimary`, `secondary`, `hidden`). It does not list members and does not open a child connection. mongosh `load()` returns true; the object is `__memberHelloLast`. The walk, direct pin, secondaries-first order, hello warnings, and `db` / `sessionSnapshot` restore stay as in 0.3.0. dbstats carries its own topology walk, which hides this fan-out, so it stays off the example.
 
-- Additional command profiles. autoCompact is the next per-member job. The dbstats measurement profile shipped in 0.3.0.
+**Apply (shell):** parent URIs stay `db.getMongo().getURI()` (already; do not switch to `mongo._uri`). WHATWG `URL` rejects comma-separated hosts: parse userinfo and query from the first host, and re-encode userinfo. Do not send awaitable `hello` (`maxAwaitTimeMS` / `topologyVersion`). A per-host job is `await load()` of a script whose argv test says it is not the CLI file (`memberHello.js` is the example; `dbstats.js` uses the same argv test), not a scraped banner.
+
+- Additional command profiles. autoCompact is the next per-member job. The default example is `memberHello.js` (0.3.1).
 - Standalone, load-balanced, and arbiters as targets. Seed-list arbiters are already skipped.
 - Execution modes still open: shards in parallel / serial per shard; limited pool; jitter; timeout cancel. The 0.3.0 member walk is serial. (dbstats’ internal stats **task pool** is separate — discovery owns cross-host fan-out.)
 - Target primary vs secondaries only.
 - Load / lag metrics beside each directed command.
+
+### `memberHello.js`
+
+**Live: v0.1.0.** No archive line. The `discovery.js` example job. One `hello` on the current connection: `me`, `setName`, `msg`, `isWritablePrimary`, `secondary`, `hidden`. It does not list members and does not open a child connection. `mongosh --file` prints the object. `load()` stays quiet. mongosh `load()` returns true; the object is `__memberHelloLast` (`globalThis`, because the async IIFE is strict).
 
 ### `congestionMonitor.js`
 
