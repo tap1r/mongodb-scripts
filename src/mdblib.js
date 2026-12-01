@@ -1,6 +1,6 @@
 /*
  *  Name: "mdblib.js"
- *  Version: "1.5.0"
+ *  Version: "1.6.0"
  *  Description: mongosh shell helper library
  *  Disclaimer: https://raw.githubusercontent.com/tap1r/mongodb-scripts/master/DISCLAIMER.md
  *  Authors: ["tap1r <luke.prochazka@gmail.com>"]
@@ -12,12 +12,14 @@
  *  identity; materializeNodes({ depth }) gathers remotes via child Mongo()
  *  (no load of discovery.js). resolveOptions overlays JSONC then --eval.
  *  for(db) still TBA. Overlapping topology fan-out is TABLED.
+ *  renderTable paints a sectioned two-column box. tableStyle is the
+ *  fuzzer HUD look. JSON takes no stylesheet.
  */
 
 if (typeof __lib === 'undefined') (
    __lib = {
       "name": "mdblib.js",
-      "version": "1.5.0"
+      "version": "1.6.0"
    });
 
 /*  Notes:
@@ -561,6 +563,129 @@ function stripAnsiMarkup(text) {
    return text.replace(ANSI_TAG_RE, (all, tag) => (
       ansiTagCodeOf(tag) === undefined ? all : ''
    )).replace(ANSI_CSI_RE, '');
+}
+
+/*
+ *  Sectioned two-column box. A stylesheet names the chrome and the role
+ *  colours. Cell values may already contain [tag] markup. JSON is not
+ *  this path.
+ */
+const tableStyle = {
+   "name": "fuzzer",
+   "minValueWidth": 24,
+   "rule": "dim",
+   "title": ["bold", "yellow"],
+   "label": "cyan",
+   "glyphs": {
+      "top": ["╭", "┬", "╮"],
+      "mid": ["├", "┼", "┤"],
+      "bottom": ["╰", "┴", "╯"],
+      "bar": "│",
+      "line": "─"
+   },
+   "roles": {
+      "measure": "blue",
+      "unit": "dim",
+      "ok": "green",
+      "warn": "yellow",
+      "off": "dim",
+      "error": "red",
+      "name": "green"
+   }
+};
+
+function paintRole(role, text, style) {
+   const look = style || tableStyle;
+   const tag = look.roles && look.roles[role];
+   const body = text == null ? '' : String(text);
+   if (!tag) return body;
+   return `[${tag}]${body}[/]`;
+}
+
+function tableVisibleLength(text) {
+   return stripAnsiMarkup(String(text)).length;
+}
+
+function tablePadVisible(text, width) {
+   const gap = width - tableVisibleLength(text);
+   return gap > 0 ? text + ' '.repeat(gap) : text;
+}
+
+function tableGlyph(style, name, fallback) {
+   const glyphs = style && style.glyphs;
+   const value = glyphs && glyphs[name];
+   return value == null ? fallback : value;
+}
+
+function tablePaintRule(left, mid, right, title, leftSpan, rightSpan, style) {
+   /*
+    *  Colour tags set a new SGR code. They do not nest, so a title sits
+    *  between dim segments.
+    */
+   const look = style || tableStyle;
+   const line = tableGlyph(look, 'line', '─');
+   const ruleTag = look.rule || 'dim';
+   const titleTags = Array.isArray(look.title) ? look.title : ['bold', 'yellow'];
+   const open = titleTags.map(tag => `[${tag}]`).join('');
+   const dim = (body) => `[${ruleTag}]${body}[/]`;
+   const rightBody = line.repeat(rightSpan);
+   if (!title)
+      return dim(`${left}${line.repeat(leftSpan)}${mid}${rightBody}${right}`);
+   const stamp = `${line} ${title} `;
+   if (stamp.length >= leftSpan) {
+      const cut = Math.max(0, leftSpan - 2);
+      return `${dim(`${left}${line} `)}${open}${title.slice(0, cut)}[/]${dim(`${mid}${rightBody}${right}`)}`;
+   }
+   const rest = line.repeat(leftSpan - stamp.length);
+   return `${dim(`${left}${line} `)}${open}${title}[/]${dim(` ${rest}${mid}${rightBody}${right}`)}`;
+}
+
+function tablePaintRow(label, value, labelW, valueW, style) {
+   const look = style || tableStyle;
+   const bar = tableGlyph(look, 'bar', '│');
+   const ruleTag = look.rule || 'dim';
+   const labelTag = look.label || 'cyan';
+   const dim = (body) => `[${ruleTag}]${body}[/]`;
+   const name = label == null ? '' : String(label);
+   return `${dim(bar)} ${tablePadVisible(`[${labelTag}]${name}[/]`, labelW)} ${dim(bar)} ${tablePadVisible(value, valueW)} ${dim(bar)}`;
+}
+
+function measureTable(sections, style) {
+   const look = style || tableStyle;
+   const minValue = Number.isFinite(+look.minValueWidth) ? +look.minValueWidth : 24;
+   let labelW = 0;
+   let valueW = 0;
+   (sections || []).forEach(section => {
+      const rows = (section && (section.rows || section[1])) || [];
+      rows.forEach(([label, value]) => {
+         labelW = Math.max(labelW, String(label == null ? '' : label).length);
+         valueW = Math.max(valueW, tableVisibleLength(value));
+      });
+   });
+   return { "labelW": labelW, "valueW": Math.max(valueW, minValue) };
+}
+
+function renderTable(sections, style, widths) {
+   const look = style || tableStyle;
+   const measured = widths || measureTable(sections, look);
+   const labelW = measured.labelW;
+   const valueW = measured.valueW;
+   const leftSpan = labelW + 2;
+   const rightSpan = valueW + 2;
+   const top = tableGlyph(look, 'top', ['╭', '┬', '╮']);
+   const mid = tableGlyph(look, 'mid', ['├', '┼', '┤']);
+   const bottom = tableGlyph(look, 'bottom', ['╰', '┴', '╯']);
+   const list = sections || [];
+   list.forEach((section, i) => {
+      const title = section && section.title != null ? section.title : (section && section[0]) || '';
+      const rows = (section && (section.rows || section[1])) || [];
+      const glyph = i === 0 ? top : mid;
+      const rule = tablePaintRule(glyph[0], glyph[1], glyph[2], title, leftSpan, rightSpan, look);
+      console.log((i === 0 ? '\n' : '') + rule);
+      rows.forEach(([label, value]) => console.log(tablePaintRow(label, value, labelW, valueW, look)));
+   });
+   console.log(tablePaintRule(bottom[0], bottom[1], bottom[2], '', leftSpan, rightSpan, look));
+   return { "labelW": labelW, "valueW": valueW };
 }
 
 function formatLogArgs(args, isTTY) {

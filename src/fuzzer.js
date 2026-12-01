@@ -1,6 +1,6 @@
 /*
  *  Name: "fuzzer.js"
- *  Version: "1.17.1"
+ *  Version: "1.17.2"
  *  Description: "pseudorandom data generator, with some fuzzing capability"
  *  Disclaimer: "https://raw.githubusercontent.com/tap1r/mongodb-scripts/master/DISCLAIMER.md"
  *  Authors: ["tap1r <luke.prochazka@gmail.com>"]
@@ -14,7 +14,7 @@
 // optionsVersion must match OPTIONS_VERSION. A mismatch or an unknown key warns. The run continues.
 // planOnly true prints the HUD and returns. Nothing is dropped, created, or inserted.
 // fillToCount true makes totalDocs the count the collection should hold. The run inserts the difference.
-// output.format is table (the HUD, painted from the contract) or json (the contract, once). table is an alias of tabular.
+// output.format is table (the HUD, painted from the contract by renderTable) or json (the contract, once). table is an alias of tabular.
 // Explicit path: var optionsFile = "PATH". --eval var options overlays the file.
 // JSONC parse/search lives in mdblib resolveOptions.
 // Sample schemas: schema-a.jsonc, schema-b.jsonc, schema-c.jsonc
@@ -29,7 +29,7 @@
  */
 
 (() => {
-   const __script = { "name": "fuzzer.js", "version": "1.17.1" };
+   const __script = { "name": "fuzzer.js", "version": "1.17.2" };
    if (typeof __lib === 'undefined') {
       /*
        *  Load helper library mdblib.js
@@ -877,31 +877,8 @@
       return [meta.type, meta.comment].filter(Boolean).join(': ');
    }
 
-   function visibleLength(text) {
-      return stripAnsiMarkup(String(text)).length;
-   }
-
-   function padVisible(text, width) {
-      const gap = width - visibleLength(text);
-      return gap > 0 ? text + ' '.repeat(gap) : text;
-   }
-
-   // Colour tags set a new SGR code. They do not nest, so a title sits between dim segments.
-   function paintRule(left, mid, right, title, leftSpan, rightSpan) {
-      const rightBody = '─'.repeat(rightSpan);
-      if (!title)
-         return `[dim]${left}${'─'.repeat(leftSpan)}${mid}${rightBody}${right}[/]`;
-      const stamp = `─ ${title} `;
-      if (stamp.length >= leftSpan) {
-         const cut = Math.max(0, leftSpan - 2);
-         return `[dim]${left}─ [/][bold][yellow]${title.slice(0, cut)}[/][dim]${mid}${rightBody}${right}[/]`;
-      }
-      const rest = '─'.repeat(leftSpan - stamp.length);
-      return `[dim]${left}─ [/][bold][yellow]${title}[/][dim] ${rest}${mid}${rightBody}${right}[/]`;
-   }
-
-   function paintRow(label, value, labelW, valueW) {
-      return `[dim]│[/] ${padVisible(`[cyan]${label}[/]`, labelW)} [dim]│[/] ${padVisible(value, valueW)} [dim]│[/]`;
+   function role(name, text) {
+      return paintRole(name, text, tableStyle);
    }
 
    let hudLabelW = 0;
@@ -952,7 +929,7 @@
    function scriptVersion() {
       return (typeof __fuzzerScript !== 'undefined' && __fuzzerScript && __fuzzerScript.version)
          ? __fuzzerScript.version
-         : '1.17.1';
+         : '1.17.2';
    }
 
    function namespaceContract() {
@@ -1199,17 +1176,17 @@
       const value = String(text);
       const match = /^(-?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)([\s\S]*)$/i.exec(value);
       if (!match)
-         return `[blue]${value}[/]`;
+         return role('measure', value);
       if (!match[2])
-         return `[blue]${match[1]}[/]`;
-      return `[blue]${match[1]}[/][dim]${match[2]}[/]`;
+         return role('measure', match[1]);
+      return role('measure', match[1]) + role('unit', match[2]);
    }
 
    function paintNamespace(namespace) {
       if (!namespace || namespace.action == null)
          return (namespace && namespace.name) || '';
-      const colour = namespace.action === 'drop' ? 'yellow' : 'green';
-      return `${namespace.name}  [${colour}]${namespace.action}[/]`;
+      const actionRole = namespace.action === 'drop' ? 'warn' : 'ok';
+      return `${namespace.name}  ${role(actionRole, namespace.action)}`;
    }
 
    function paintDraws(draws) {
@@ -1218,15 +1195,15 @@
       return draws.map(draw => {
          const parts = [];
          if (draw.slots)
-            parts.push(`[blue]${draw.name}[/]×[blue]${grouped(draw.slots)}[/]`);
+            parts.push(`${role('measure', draw.name)}×${role('measure', grouped(draw.slots))}`);
          else
-            parts.push(`[blue]${draw.name}[/]`);
+            parts.push(role('measure', draw.name));
          if (draw.point)
-            parts.push(`[dim]${draw.point}[/]`);
+            parts.push(role('off', draw.point));
          if (draw.span)
-            parts.push(`every [blue]${grouped(draw.span)}[/]`);
+            parts.push(`every ${role('measure', grouped(draw.span))}`);
          if (draw.with)
-            parts.push(`with [blue]${draw.with}[/] [blue]${draw.correlation}[/]`);
+            parts.push(`with ${role('measure', draw.with)} ${role('measure', draw.correlation)}`);
          return parts.join(' ');
       }).join('  ');
    }
@@ -1234,10 +1211,10 @@
    function paintRun(contract) {
       const rows = [
          ['namespace', paintNamespace(contract.namespace)],
-         ['documents', contract.documents == null ? '[dim]skipped[/]' : `[blue]${grouped(contract.documents)}[/]`],
-         ...(contract.fill ? [['fill', `[blue]${grouped(contract.fill.existing)}[/]  [dim]of[/]  [blue]${grouped(contract.fill.target)}[/]`]] : []),
-         ['writer concurrency', `[blue]${contract.writerConcurrency}[/]`],
-         ['plan', contract.planOnly ? '[yellow]only[/]' : '[green]write[/]']
+         ['documents', contract.documents == null ? role('off', 'skipped') : role('measure', grouped(contract.documents))],
+         ...(contract.fill ? [['fill', `${role('measure', grouped(contract.fill.existing))}  ${role('unit', 'of')}  ${role('measure', grouped(contract.fill.target))}`]] : []),
+         ['writer concurrency', role('measure', contract.writerConcurrency)],
+         ['plan', contract.planOnly ? role('warn', 'only') : role('ok', 'write')]
       ];
       const draws = paintDraws(contract.draws);
       if (draws)
@@ -1246,9 +1223,9 @@
    }
 
    function paintWindow(windowSpec) {
-      const tail = windowSpec.unbounded ? '  [dim]unbounded[/]' : '';
+      const tail = windowSpec.unbounded ? `  ${role('off', 'unbounded')}` : '';
       const rows = [
-         ['distribution', `[green]${windowSpec.distribution}[/]${tail}`]
+         ['distribution', `${role('ok', windowSpec.distribution)}${tail}`]
       ];
       (windowSpec.shape || []).forEach(row => {
          rows.push([row.label, paintMeasure(row.value)]);
@@ -1259,49 +1236,49 @@
 
    function paintCompressor(collection) {
       if (collection.compressorNote === 'view')
-         return '[dim]omitted[/]  [dim](view)[/]';
+         return `${role('off', 'omitted')}  ${role('off', '(view)')}`;
       if (collection.compressorNote === 'shared tier')
-         return '[yellow]omitted[/]  [dim](shared tier)[/]';
+         return `${role('warn', 'omitted')}  ${role('off', '(shared tier)')}`;
       if (collection.compressorNote)
-         return `[green]${collection.compressor}[/]  [yellow]${collection.compressorNote}[/]`;
-      return `[green]${collection.compressor}[/]`;
+         return `${role('ok', collection.compressor)}  ${role('warn', collection.compressorNote)}`;
+      return role('ok', collection.compressor);
    }
 
    function paintWriteConcern(concern) {
       const parts = [
-         `[dim]w=[/][blue]${concern.w}[/]`,
-         `[dim]j=[/][blue]${concern.j}[/]`
+         `${role('unit', 'w=')}${role('measure', concern.w)}`,
+         `${role('unit', 'j=')}${role('measure', concern.j)}`
       ];
       if (concern && hasOwn(concern, 'wtimeout'))
-         parts.push(`[dim]wtimeout=[/][blue]${concern.wtimeout}[/]`);
+         parts.push(`${role('unit', 'wtimeout=')}${role('measure', concern.wtimeout)}`);
       return parts.join('  ');
    }
 
    function paintTimeSeries(series) {
       if (!series)
-         return '[dim]off[/]';
+         return role('off', 'off');
       const ttl = series.expireAfterSeconds
-         ? `  [dim]ttl[/] [blue]${series.expireAfterSeconds}s[/]`
+         ? `  ${role('unit', 'ttl')} ${role('measure', `${series.expireAfterSeconds}s`)}`
          : '';
-      return `[green]${series.timeField}[/] [dim]/[/] [green]${series.metaField}[/] [dim]/[/] [green]${series.granularity}[/]${ttl}`;
+      return `${role('ok', series.timeField)} ${role('unit', '/')} ${role('ok', series.metaField)} ${role('unit', '/')} ${role('ok', series.granularity)}${ttl}`;
    }
 
    function paintCapped(capped) {
       if (!capped)
-         return '[dim]off[/]';
-      return `[dim]size[/] [blue]${capped.size}[/]  [dim]max[/] [blue]${capped.max}[/]`;
+         return role('off', 'off');
+      return `${role('unit', 'size')} ${role('measure', capped.size)}  ${role('unit', 'max')} ${role('measure', capped.max)}`;
    }
 
    function paintSharding(shard) {
       if (shard && shard.skipped === 'capped')
-         return '[yellow]skipped[/]  [dim](capped)[/]';
+         return `${role('warn', 'skipped')}  ${role('off', '(capped)')}`;
       if (!shard || !shard.enabled)
-         return '[dim]off[/]';
+         return role('off', 'off');
       let text = oneLine(shard.key);
       if (shard.zones)
-         text += `  [dim]zones[/] [blue]${shard.zones}[/]`;
+         text += `  ${role('unit', 'zones')} ${role('measure', shard.zones)}`;
       if (shard.presplit)
-         text += '  [green]presplit[/]';
+         text += `  ${role('ok', 'presplit')}`;
       return text;
    }
 
@@ -1314,26 +1291,26 @@
          ['capped', paintCapped(collection.capped)]
       ];
       if (collection.viewOn)
-         rows.push(['view', `[green]${collection.viewOn}[/]`]);
+         rows.push(['view', role('ok', collection.viewOn)]);
       if (collection.clustered)
-         rows.push(['clustered', '[green]_id[/]']);
+         rows.push(['clustered', role('ok', '_id')]);
       if (hasOwn(collection, 'images'))
-         rows.push(['images', collection.images ? '[green]pre/post[/]' : '[dim]off[/]']);
+         rows.push(['images', collection.images ? role('ok', 'pre/post') : role('off', 'off')]);
       if (collection.validator) {
-         rows.push(['validator', `[blue]${collection.validator.level}[/]  [dim]/[/]  [blue]${collection.validator.action}[/]`]);
+         rows.push(['validator', `${role('measure', collection.validator.level)}  ${role('unit', '/')}  ${role('measure', collection.validator.action)}`]);
       }
       if (collection.indexDefaults)
-         rows.push(['index defaults', '[green]set[/]']);
+         rows.push(['index defaults', role('ok', 'set')]);
       rows.push(['sharding', paintSharding(collection.sharding)]);
       return rows;
    }
 
    function paintSchemas(schemas) {
       return (schemas || []).map(sample => {
-         const weightText = sample.omitted ? '[dim]0[/]' : `[blue]${sample.weight}[/]`;
-         const omitted = sample.omitted ? '  [dim]omitted[/]' : '';
+         const weightText = sample.omitted ? role('off', '0') : role('measure', sample.weight);
+         const omitted = sample.omitted ? `  ${role('off', 'omitted')}` : '';
          const detailText = sample.detail
-            ? (sample.omitted ? `  [dim]${sample.detail}[/]` : `  ${sample.detail}`)
+            ? (sample.omitted ? `  ${role('off', sample.detail)}` : `  ${sample.detail}`)
             : '';
          return [sample.file, `${weightText}${omitted}${detailText}`];
       });
@@ -1342,74 +1319,58 @@
    function paintIndexes(indexes) {
       const rows = [
          ['build', indexes.build
-            ? `[green]${indexes.order}[/]  [dim]quorum[/] [blue]${indexes.commitQuorum}[/]`
-            : '[dim]off[/]'],
-         ['existing', indexes.existing === 'drop' ? '[yellow]drop[/]' : '[dim]keep[/]']
+            ? `${role('ok', indexes.order)}  ${role('unit', 'quorum')} ${role('measure', indexes.commitQuorum)}`
+            : role('off', 'off')],
+         ['existing', indexes.existing === 'drop' ? role('warn', 'drop') : role('off', 'keep')]
       ];
       if (!indexes.build)
          return rows;
       (indexes.groups || []).forEach(group => {
          const keys = group.keys || [];
          if (!keys.length) {
-            rows.push([group.label, '[dim]none[/]']);
+            rows.push([group.label, role('off', 'none')]);
             return;
          }
          if (group.label === 'index' && indexes.collation) {
             const word = indexes.collation.source === 'specified'
-               ? '[green]specified[/]'
-               : '[dim]inherited[/]';
+               ? role('ok', 'specified')
+               : role('off', 'inherited');
             const locale = indexes.collation.locale;
-            rows.push(['collation', locale ? `${word}  [blue]${locale}[/]` : word]);
+            rows.push(['collation', locale ? `${word}  ${role('measure', locale)}` : word]);
          }
-         const lang = group.language ? `  [dim]lang[/] [blue]${group.language}[/]` : '';
+         const lang = group.language ? `  ${role('unit', 'lang')} ${role('measure', group.language)}` : '';
          keys.forEach(spec => rows.push([group.label, `${oneLine(spec)}${lang}`]));
       });
       return rows;
    }
 
-   // Colour is applied here. The rows are the contract.
+   // Roles come from tableStyle. The rows are the contract.
    function printHud() {
       const contract = outputContract();
       const sections = [
-         ['run', paintRun(contract)],
-         ['window', paintWindow(contract.window)],
-         ['collection', paintCollection(contract.collection)],
-         ['schemas', paintSchemas(contract.schemas)],
-         ['indexes', paintIndexes(contract.indexes)]
+         { "title": 'run', "rows": paintRun(contract) },
+         { "title": 'window', "rows": paintWindow(contract.window) },
+         { "title": 'collection', "rows": paintCollection(contract.collection) },
+         { "title": 'schemas', "rows": paintSchemas(contract.schemas) },
+         { "title": 'indexes', "rows": paintIndexes(contract.indexes) }
       ];
-      let labelW = 0;
-      let valueW = 0;
-      sections.forEach(([, rows]) => {
-         rows.forEach(([label, value]) => {
-            labelW = Math.max(labelW, String(label).length);
-            valueW = Math.max(valueW, visibleLength(value));
-         });
-      });
-      hudLabelW = labelW;
-      hudValueW = Math.max(valueW, 24);
+      const widths = measureTable(sections, tableStyle);
+      hudLabelW = widths.labelW;
+      hudValueW = widths.valueW;
       const file = contract.optionsPath;
       const optionLines = file ? wrapPlain(file, hudValueW) : ['defaults'];
       const base = file ? file.slice(Math.max(file.lastIndexOf('/'), file.lastIndexOf('\\')) + 1) : '';
       optionLines.forEach((chunk, i) => {
-         let value = '[dim]defaults[/]';
+         let value = role('off', 'defaults');
          if (file) {
             const at = base ? chunk.lastIndexOf(base) : -1;
             value = at < 0
-               ? `[dim]${chunk}[/]`
-               : `[dim]${chunk.slice(0, at)}[/]${chunk.slice(at)}`;
+               ? role('off', chunk)
+               : role('off', chunk.slice(0, at)) + chunk.slice(at);
          }
-         sections[0][1].push([i === 0 ? 'options' : '', value]);
+         sections[0].rows.push([i === 0 ? 'options' : '', value]);
       });
-      const leftSpan = hudLabelW + 2;
-      const rightSpan = hudValueW + 2;
-      sections.forEach(([title, rows], i) => {
-         const rule = i === 0
-            ? paintRule('╭', '┬', '╮', title, leftSpan, rightSpan)
-            : paintRule('├', '┼', '┤', title, leftSpan, rightSpan);
-         console.log((i === 0 ? '\n' : '') + rule);
-         rows.forEach(([label, value]) => console.log(paintRow(label, value, hudLabelW, hudValueW)));
-      });
-      console.log(paintRule('╰', '┴', '╯', '', leftSpan, rightSpan));
+      renderTable(sections, tableStyle, widths);
    }
 
    function wrapPlain(text, width) {
@@ -1462,18 +1423,20 @@
          batchHud.clear();
          progressLive = false;
       }
-      const leftSpan = hudLabelW + 2;
-      const rightSpan = hudValueW + 2;
-      console.log('\n' + paintRule('╭', '┬', '╮', 'built', leftSpan, rightSpan));
+      const painted = [];
       rows.forEach(row => {
          const failed = !!row.error;
          const plain = failed ? row.error : row.names.join(', ');
-         const colour = failed ? 'red' : 'blue';
+         const tone = failed ? 'error' : 'measure';
          wrapCell(plain, hudValueW).forEach((chunk, i) => {
-            console.log(paintRow(i === 0 ? row.label : '', `[${colour}]${chunk}[/]`, hudLabelW, hudValueW));
+            painted.push([i === 0 ? row.label : '', role(tone, chunk)]);
          });
       });
-      console.log(paintRule('╰', '┴', '╯', '', leftSpan, rightSpan));
+      renderTable(
+         [{ "title": 'built', "rows": painted }],
+         tableStyle,
+         { "labelW": hudLabelW, "valueW": hudValueW }
+      );
    }
 
    async function main() {
