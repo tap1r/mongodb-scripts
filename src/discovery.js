@@ -1,8 +1,8 @@
 (async() => {
    /*
     *  Name: "discovery.js"
-    *  Version: "0.3.1"
-    *  Description: "Topology discovery and a serial per-member hello example"
+    *  Version: "0.3.2"
+    *  Description: "Topology discovery and a named per-member command"
     *  Disclaimer: "https://raw.githubusercontent.com/tap1r/mongodb-scripts/master/DISCLAIMER.md"
     *  Authors: ["tap1r <luke.prochazka@gmail.com>"]
     *  Guide: "https://raw.githubusercontent.com/tap1r/mongodb-scripts/master/mongosh-scripting-guide.md"
@@ -11,7 +11,7 @@
     *  Legacy archive line: v0.2.1 is the snapshot for this script. mongosh-only
     *  (async IIFE, named capture groups; incompatible with legacy mongo). Still
     *  the demarked version for the whole-tree freeze. Further feature work
-    *  (autoCompact profile, standalone/LB/arbiters, pool/jitter/cancel)
+    *  (for(db), script commands, standalone/LB/arbiters, pool/jitter/cancel)
     *  targets mongosh; see ROADMAP.md → Legacy mongo shell retirement.
     *
     *  Notes:
@@ -21,6 +21,10 @@
     *  - only supports driver URI parameters, some driver options may not be supported
     *  - WARNING: debugging may leak credentials
     *
+    *  0.3.2 selects the per-member job with `command`. The default is
+    *  memberHello. --eval 'var command = "whatsmyuri"'. The other names
+    *  call the in-file stubs. autoCompact and compact do not load those
+    *  scripts. An unknown name throws before the walk.
     *  0.3.1 walks topology.members serially, direct to each mongod,
     *  secondaries and hidden members first. The example job is
     *  memberHello.js: a hello identity, no topology walk. The member
@@ -29,7 +33,7 @@
     *  topology walk.
     *
     *  TBA:
-    *  - Additional command profiles (autoCompact is the next per-member job)
+    *  - for(db), then load() of a real script such as autoCompact.js
     *  - Add standalone host discovery
     *  - Add LoadBalanced topology type
     *  - Add support for arbiters as targets
@@ -45,6 +49,12 @@
    // Usage: mongosh [connection options] [--quiet] [-f|--file] </path/to/>discovery.js
 
    // Example: mongosh --host "replset/localhost" discovery.js
+
+   // Example: mongosh --host "replset/localhost" --eval 'var command = "whatsmyuri"' discovery.js
+
+   // command names: memberHello (default), whatsmyuri, autoCompact, compact,
+   // dbList, appendOplogNote, shardingState, memberCmd, mongosCmd, shardCmd,
+   // csrsCmd, csrsHostCmd. autoCompact and compact are the in-file stubs.
 
    function parseReplSetHosts(hostString) {
       const { setName = null, seedList = null } = /^(?<setName>[^/]+)\/(?<seedList>.+)$/.exec(hostString)?.groups || {};
@@ -782,7 +792,51 @@
       };
    }
 
-   async function profileMember(member, scriptPath) {
+   function commandName() {
+      /*
+       *  --eval 'var command = "..."' is a global. This IIFE is strict, so
+       *  the name is only read. The default stays memberHello.
+       */
+      let name = '';
+      if (typeof command === 'string') name = command.trim();
+      if (!name && typeof globalThis !== 'undefined' && typeof globalThis.command === 'string') {
+         name = globalThis.command.trim();
+      }
+      return name || 'memberHello';
+   }
+
+   function commandTable() {
+      return {
+         "memberHello": null,
+         "whatsmyuri": whatsmyuri,
+         "autoCompact": autoCompact,
+         "compact": compact,
+         "dbList": dbList,
+         "appendOplogNote": appendOplogNote,
+         "shardingState": shardingState,
+         "memberCmd": memberCmd,
+         "mongosCmd": mongosCmd,
+         "shardCmd": shardCmd,
+         "csrsCmd": csrsCmd,
+         "csrsHostCmd": csrsHostCmd
+      };
+   }
+
+   function resolveCommand(name) {
+      const table = commandTable();
+      if (!Object.prototype.hasOwnProperty.call(table, name)) {
+         const names = Object.keys(table).join(', ');
+         throw new Error(`discovery.js: unknown command ${name}. Commands: ${names}`);
+      }
+      return { "name": name, "fn": table[name] };
+   }
+
+   function commandRejected(payload) {
+      if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return false;
+      return payload.ok === 0 || payload.ok === false;
+   }
+
+   async function profileMember(member, spec, scriptPath) {
       const warnings = [];
       try {
          const payload = await withDirectMember(member.host, async () => {
@@ -791,17 +845,30 @@
             } catch (e) {
                warnings.push({ "code": 'hello', "message": errorText(e) });
             }
-            clearMemberHello();
-            const loaded = await load(scriptPath);
-            const identity = readMemberHello(loaded);
-            clearMemberHello();
-            return identity;
+            if (spec.name === 'memberHello') {
+               clearMemberHello();
+               const loaded = await load(scriptPath);
+               const identity = readMemberHello(loaded);
+               clearMemberHello();
+               return identity;
+            }
+            return await spec.fn(db);
          });
-         if (!payload || typeof payload !== 'object') {
-            return memberResult(member, false, null, warnings, 'memberHello.js returned no result');
+         if (spec.name === 'memberHello') {
+            if (!payload || typeof payload !== 'object') {
+               return memberResult(member, false, null, warnings, 'memberHello.js returned no result');
+            }
+            const contractWarnings = Array.isArray(payload.warnings) ? payload.warnings : [];
+            return memberResult(member, true, payload, warnings.concat(contractWarnings), null);
          }
-         const contractWarnings = Array.isArray(payload.warnings) ? payload.warnings : [];
-         return memberResult(member, true, payload, warnings.concat(contractWarnings), null);
+         if (payload == null) {
+            return memberResult(member, false, null, warnings, `${spec.name} returned no result`);
+         }
+         if (commandRejected(payload)) {
+            const message = payload.errmsg || payload.message || `${spec.name} returned ok: 0`;
+            return memberResult(member, false, payload, warnings, String(message));
+         }
+         return memberResult(member, true, payload, warnings, null);
       } catch (e) {
          return memberResult(member, false, null, warnings, errorText(e));
       }
@@ -832,18 +899,20 @@
 
    async function main() {
       /*
-       *  Discover the topology, then run memberHello.js on each data member.
-       *  Serial, direct, secondaries first. mongos and CSRS are not targets.
-       *  Standalone and load-balanced types stay TBA.
+       *  Discover the topology, then run the named command on each data
+       *  member. Serial, direct, secondaries first. mongos and CSRS are
+       *  not targets. Standalone and load-balanced types stay TBA.
+       *  An unknown command throws before any connection.
        */
-      const scriptPath = findScript('memberHello.js');
+      const spec = resolveCommand(commandName());
+      const scriptPath = spec.name === 'memberHello' ? findScript('memberHello.js') : '';
       const topology = discoverTopology();
       const members = await orderDataMembers(topology.members);
       const results = { "members": [] };
       for (let i = 0; i < members.length; i++) {
-         results.members.push(await profileMember(members[i], scriptPath));
+         results.members.push(await profileMember(members[i], spec, scriptPath));
       }
-      return { topology, results };
+      return { "command": spec.name, topology, results };
    }
 
    console.log(await main());
