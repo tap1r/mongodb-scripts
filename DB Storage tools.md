@@ -66,15 +66,16 @@ Further filter, sort, catalog, topology, and profile examples live in the [dbsta
 * **verbosity** (tabular / nsTable / HTML initial view): `full` (collections + indexes + views), `summary` (database rollup), `summaryIdx` (collections + indexes), `compactOnly` (rows with a compact/rebuild/wait/resync action). JSON stays the full payload.
 * **topology.depth** default `expanded` (catalog + `$collStats` per member, one table per node). `summary` is `$stats` on remotes plus the connecting catalog and a member footer. `topology.discover` default true; shared-tier / serverless stay one node.
 * **Sharded:** CSRS members are listed. When they are, the mongos row is `cluster data (no local/metadata)` (no `config` / `local` from the router). **Cluster consumption (total)** sums mongod dbPaths (WiredTiger collection and index files). Logs, binaries, journals, and FTDC add further disk use.
-* **Action** (the HTML heading stays **Compaction**) is the most targeted operation. A collection is `compact` when the collection qualifies, or when a ready index is `rebuild` or `_id_` `compact`. `wait` on `local.oplog.rs` stays `wait`. Index rows stay index actions. A database or dbPath rollup prints an action only for that whole row (`resync` when that dbPath’s collection storage is above 50%). The cell is blank when a narrower row has the work, and `————` when every child is quiet. Summary, which hides those rows, prints counts such as `rebuild ×7`. `nsTable` summary has no per-database index subtotal, so **All indexes** carries that count. Cluster consumption is blank when any member has work. `compactOnly` still filters which rows print.
+* **Action** (the HTML heading stays **Compaction**) is the most targeted operation. A collection is `compact` when the collection qualifies, or when a ready index is `rebuild`, `_id_` `compact`, or the last shard-key index `compact`. `wait` on `local.oplog.rs` stays `wait`. Index rows stay index actions. A database or dbPath rollup prints an action only for that whole row (`resync` when that dbPath’s collection storage is above 50%). The cell is blank when a narrower row has the work, and `————` when every child is quiet. Summary, which hides those rows, prints counts such as `rebuild ×7`. `nsTable` summary has no per-database index subtotal, so **All indexes** carries that count. Cluster consumption is blank when any member has work. `compactOnly` still filters which rows print.
 
 ### Sample output
 
 ```text
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 Compaction helper recommendations
-  compact   Collection or _id_ index: 20% (50% for _id_) and the 1 MiB floor on
-            8.0+. compact() includes every ready index.
+  compact   Collection or _id_ index: 20% (50% for _id_, or on 6.0+ the last
+            shard-key index) and the 1 MiB floor on 8.0+. compact() includes
+            every ready index.
   rebuild   Secondary index: drop and rebuild above 50% and the same floor.
   wait      local.oplog.rs meets the collection threshold. Leave it; wait for
             capped reuse.
