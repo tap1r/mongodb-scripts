@@ -393,12 +393,13 @@ json/html must resolve **before** loader banners so a file-only `output.format` 
 `process.argv` lists the script passed as `-f` / `--file` / a positional `*.js`. `load('other.js')` does not change that list. `dbstats.js` treats “argv names `dbstats.js`” as the interactive CLI. Any other entry (`load()`, or another `--file` that loads it) is module mode: no banner, and the async IIFE returns the JSON contract.
 
 ```javascript
-const report = await load('dbstats.js');
+await load('dbstats.js');
+const report = __dbstatsLastContract;
 ```
 
-`await` the `load()`. The file’s async IIFE is user code; the rewriter does not await it for the caller. The IIFE’s return value is the contract (`return dbStats` at the bottom of `dbstats.js`).
+`await` the `load()`. The file’s async IIFE is user code; the rewriter does not await it for the caller. The IIFE’s return value is the contract. mongosh `load()` itself returns true (dbstats 1.2.22 also stores that object on `__dbstatsLastContract`).
 
-`autoCompact.js`, `onlineDefrag.js`, `fuzzer.js`, and `oplogchurn.js` use the same argv test (`isAutoCompactCliFile`, `isOnlineDefragCliFile`, `isFuzzerCliFile`, `isOplogchurnCliFile`). A `load()` of those files does not print the banner. `onlineDefrag.js` does not `load()` dbstats; a snapshot belongs on `await load('dbstats.js')`, not a scraped table.
+`autoCompact.js`, `onlineDefrag.js`, `fuzzer.js`, and `oplogchurn.js` use the same argv test (`isAutoCompactCliFile`, `isOnlineDefragCliFile`, `isFuzzerCliFile`, `isOplogchurnCliFile`). A `load()` of those files does not print the banner. `onlineDefrag.js` does not `load()` dbstats; a snapshot is `__dbstatsLastContract` after `await load('dbstats.js')`, not a scraped table.
 
 ---
 
@@ -534,7 +535,7 @@ child.close();
 | `db.getMongo().getURI()` for the parent string | `mongo._uri` (private; can lag) |
 | Probe `--eval` globals inside an IIFE with **no** parameter of that name | `(async (options) => {})()` (parameter hides the global) |
 | Overlay defaults from a JSONC file (`mdblib.resolveOptions`, deep-merge objects) | `require('jsonc-require')` for options, or a regex literal inside JSON |
-| `await load('dbstats.js')` when argv does not name that file | Scrape the interactive report, or expect `load()` to be rewriter-awaited |
+| `await load('dbstats.js')`, then read `__dbstatsLastContract` | Scrape the interactive report, or expect `load()` to return the contract |
 | `load()` for helpers that use `db` | `module.exports` (different context; `db` is missing) |
 | Throw on hard failure | `quit(1)` and trust `mongosh --file` to surface the status |
 | Integer `major.minor` compares (`2.10` ≠ `2.1`) | `Number(version())` / unary `+` on `"2.10"` |
