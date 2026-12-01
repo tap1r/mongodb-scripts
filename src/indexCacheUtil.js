@@ -1,13 +1,14 @@
 /*
  *  Name: "indexCacheUtil.js"
- *  Version: "1.2.0"
+ *  Version: "1.3.0"
  *  Description: "index cache util"
  *  Disclaimer: "https://raw.githubusercontent.com/tap1r/mongodb-scripts/master/DISCLAIMER.md"
  *  Authors: ["tap1r <luke.prochazka@gmail.com>"]
  *  Roadmap: "https://raw.githubusercontent.com/tap1r/mongodb-scripts/master/ROADMAP.md" (required context)
  *
  *  Legacy archive line: v0.1.5 (legacy/mongo-shell). This file is mongosh-only.
- *  Do not top-level-await this IIFE. Do not load mdblib.js; the walker stays local.
+ *  Do not top-level-await this IIFE. Loads mdblib.js for the report.
+ *  The catalog walker stays local. Do not switch it to listCatalogSnapshot.
  *
  *  Notes:
  *  - Node-local WiredTiger index cache snapshot. A mongos session has no WT cache.
@@ -40,6 +41,18 @@
  */
 
 // Usage: mongosh [<connection options>] [--quiet] [-f|--file] </path/to/>indexCacheUtil.js
+
+(() => {
+   if (typeof __lib === 'undefined') {
+      /*
+       *  Load helper library mdblib.js
+       */
+      let __lib = { "name": "mdblib.js", "paths": null, "path": null };
+      __lib.paths = [process.env.MDBLIB, `${process.env.HOME}/.mongodb`, '.'];
+      __lib.path = `${__lib.paths.find(path => fs.existsSync(`${path}/${__lib.name}`))}/${__lib.name}`;
+      load(__lib.path);
+   }
+})();
 
 (async() => {
    /*
@@ -562,8 +575,18 @@
       };
    }
 
-   function printLine(label, value) {
-      console.log(`\t${String(label).padEnd(36)}${value}`);
+   function paintMeasure(text) {
+      const value = String(text);
+      const match = /^([+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)(.*)$/i.exec(value);
+      if (!match)
+         return paintRole('measure', value, tableStyle);
+      if (!match[2])
+         return paintRole('measure', match[1], tableStyle);
+      return paintRole('measure', match[1], tableStyle) + paintRole('unit', match[2], tableStyle);
+   }
+
+   function paintSample(text) {
+      return text === 'n/a' ? paintRole('off', 'n/a', tableStyle) : paintMeasure(text);
    }
 
    function formatIndexLine(row) {
@@ -598,31 +621,55 @@
       const otherBytes = (indexBytes == null || collBytes == null)
          ? null
          : (cache.current - indexBytes - collBytes);
-      console.log('\n');
-      printLine('Configured WT cache size:', formatBytes(cache.configured));
-      printLine('Total bytes in cache:', formatBytes(cache.pageImages));
-      printLine('Total cache util:', formatPct(cache.pageImages, cache.configured));
-      console.log('');
-      printLine('Bytes currently in the cache:', formatBytes(cache.current));
-      printLine('Bytes not belonging to page images:', formatBytes(cache.notPageImages));
-      printLine('Cache occupancy:', formatPct(cache.current, cache.configured));
-      console.log('');
-      printLine('Total indexes size on disk:', formatBytes(indexDisk));
-      printLine('Index bytes in cache:', formatBytes(indexBytes));
-      printLine('Cache util by indexes:', formatPct(indexBytes, cache.current));
-      printLine('Index share of page images:', formatPct(indexBytes, cache.pageImages));
-      printLine('Index working set util:', formatPct(indexBytes, indexDisk));
-      console.log('');
-      printLine('Collection bytes in cache:', formatBytes(collBytes));
-      printLine('Other bytes in cache:', formatBytes(otherBytes));
-      console.log('');
-      console.log('\tGather drift (end minus start):');
-      printLine('Bytes currently in the cache:', after ? formatDelta(after.current - before.current) : 'n/a');
-      printLine('Total bytes in cache:', after ? formatDelta(after.pageImages - before.pageImages) : 'n/a');
-      console.log('');
-      printLine('Catalog:', catalog.builder === 'listCatalog' ? '$listCatalog' : 'listCollections');
-      printLine('Namespaces measured:', measured);
-      if (unauthorized) printLine('Namespaces unauthorized:', unauthorized);
+      const catalogRows = [
+         ['Catalog', catalog.builder === 'listCatalog' ? '$listCatalog' : 'listCollections'],
+         ['Namespaces measured', paintMeasure(measured)]
+      ];
+      if (unauthorized) catalogRows.push(['Namespaces unauthorized', paintMeasure(unauthorized)]);
+      if (failed) catalogRows.push(['Namespaces failed', paintMeasure(failed)]);
+      renderTable([
+         {
+            "title": 'cache',
+            "rows": [
+               ['Configured WT cache size', paintSample(formatBytes(cache.configured))],
+               ['Total bytes in cache', paintSample(formatBytes(cache.pageImages))],
+               ['Total cache util', paintSample(formatPct(cache.pageImages, cache.configured))]
+            ]
+         },
+         {
+            "title": 'occupancy',
+            "rows": [
+               ['Bytes currently in the cache', paintSample(formatBytes(cache.current))],
+               ['Bytes not belonging to page images', paintSample(formatBytes(cache.notPageImages))],
+               ['Cache occupancy', paintSample(formatPct(cache.current, cache.configured))]
+            ]
+         },
+         {
+            "title": 'indexes',
+            "rows": [
+               ['Total indexes size on disk', paintSample(formatBytes(indexDisk))],
+               ['Index bytes in cache', paintSample(formatBytes(indexBytes))],
+               ['Cache util by indexes', paintSample(formatPct(indexBytes, cache.current))],
+               ['Index share of page images', paintSample(formatPct(indexBytes, cache.pageImages))],
+               ['Index working set util', paintSample(formatPct(indexBytes, indexDisk))]
+            ]
+         },
+         {
+            "title": 'collection',
+            "rows": [
+               ['Collection bytes in cache', paintSample(formatBytes(collBytes))],
+               ['Other bytes in cache', paintSample(formatBytes(otherBytes))]
+            ]
+         },
+         {
+            "title": 'drift',
+            "rows": [
+               ['Bytes currently in the cache', paintSample(after ? formatDelta(after.current - before.current) : 'n/a')],
+               ['Total bytes in cache', paintSample(after ? formatDelta(after.pageImages - before.pageImages) : 'n/a')]
+            ]
+         },
+         { "title": 'catalog', "rows": catalogRows }
+      ], tableStyle);
       const nsLines = (nsRows || []).slice().sort((a, b) => {
          const ar = (a.resident == null) ? -1 : a.resident;
          const br = (b.resident == null) ? -1 : b.resident;
@@ -647,7 +694,6 @@
             }
          }
       }
-      if (failed) printLine('Namespaces failed:', failed);
       if (catalog.fallback === true) {
          let message = 'Catalog listing used listCollections after $listCatalog was unavailable or unauthorized.';
          if (catalog.fallbackError) message += ` ${catalog.fallbackError}`;
