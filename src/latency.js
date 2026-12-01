@@ -1,6 +1,6 @@
 /*
  *  Name: "latency.js"
- *  Version: "0.4.12"
+ *  Version: "0.5.0"
  *  Description: "Driver and network latency telemetry PoC"
  *  Disclaimer: "https://raw.githubusercontent.com/tap1r/mongodb-scripts/master/DISCLAIMER.md"
  *  Authors: ["tap1r <luke.prochazka@gmail.com>"]
@@ -23,10 +23,18 @@
    /*
     *  main
     */
-   const __script = { "name": "latency.js", "version": "0.4.12" };
-   console.log(`\n\x1b[33m#### Running script ${__script.name} v${__script.version} on shell v${version()}\x1b[0m`);
+   const __script = { "name": "latency.js", "version": "0.5.0" };
+   if (typeof __lib === 'undefined') {
+      /*
+       *  Load helper library mdblib.js
+       */
+      let __lib = { "name": "mdblib.js", "paths": null, "path": null };
+      __lib.paths = [process.env.MDBLIB, `${process.env.HOME}/.mongodb`, '.'];
+      __lib.path = `${__lib.paths.find(path => fs.existsSync(`${path}/${__lib.name}`))}/${__lib.name}`;
+      load(__lib.path);
+   }
+   console.log(`\n[yellow]#### Running script ${__script.name} v${__script.version} with ${__lib.name} v${__lib.version} on shell v${version()}[/]`);
 
-   const spacing = 1;
    const filter = `Synthetic slow operation ${UUID()} from ${Date.now()}`;
    const options = {
       "comment": filter,
@@ -39,7 +47,7 @@
    } catch(error) {
       var slowms = 200;
       // console.log('\x1b[31m[WARN] failed to acquire the slowms threshold:\x1b[0m', error);
-      console.log(`\x1b[31m[WARN] defaulting slowms to ${slowms}ms\x1b[0m`);
+      console.log(`[red][WARN] defaulting slowms to ${slowms}ms[/]`);
    }
 
    const pipeline = [
@@ -142,7 +150,7 @@
       );
    } catch(error) {
       var procType = 'unknown';
-      console.log('\x1b[31m[WARN] failed to acquire the process type:\x1b[0m', error);
+      console.log('[red][WARN] failed to acquire the process type:[/]', error);
    }
 
    t0 = Date.now();
@@ -184,35 +192,46 @@
    const timestamp = new Date().toISOString();
    const totalTime = t1 - t0;
    const rtt = t3 - t2;
-   const hostLength = 'Host:'.length + spacing + hostname.length;
-   const timeLength = 'Timestamp:'.length + spacing + timestamp.length;
-   const tableWidth = Math.max(hostLength, timeLength);
    const serverTime = durationMillis - slowms;
    const driverTime = totalTime - durationMillis - rtt;
-   const report = `\n` +
-      `\x1b[1mInternal metrics\x1b[0m\n` +
-      `\x1b[33m${'━'.repeat(tableWidth)}\x1b[0m\n` +
-      `\x1b[32m${'Host:'}\x1b[0m${hostname.padStart(tableWidth - 'Host:'.length)}\n` +
-      `\x1b[32m${'Process:'}\x1b[0m${procType.padStart(tableWidth - 'Process:'.length)}\n` +
-      `\x1b[32m${'Role:'}\x1b[0m${role.padStart(tableWidth - 'Role:'.length)}\n` +
-      `\x1b[32m${'Cloud provider:'}\x1b[0m${provider.padStart(tableWidth - 'Cloud provider:'.length)}\n` +
-      `\x1b[32m${'Cloud region:'}\x1b[0m${region.padStart(tableWidth - 'Cloud region:'.length)}\n` +
-      `\x1b[32m${'Availability zone:'}\x1b[0m${availabilityZone.padStart(tableWidth - 'Availability zone:'.length)}\n` +
-      `\x1b[32m${'Disk state:'}\x1b[0m${diskState.padStart(tableWidth - 'Disk state:'.length)}\n` +
-      `\x1b[32m${'Workload type:'}\x1b[0m${workloadType.padStart(tableWidth - 'Workload type:'.length)}\n` +
-      `\x1b[32m${'Node type:'}\x1b[0m${nodeType.padStart(tableWidth - 'Node type:'.length)}\n` +
-      `\x1b[32m${'Timestamp:'}\x1b[0m${timestamp.padStart(tableWidth - 'Timestamp:'.length)}\n` +
-      `\x1b[32m${'Delay factor (slowms):'}\x1b[0m${`${slowms} ms`.padStart(tableWidth - 'Delay factor (slowms):'.length)}\n` +
-      `\x1b[32m${'Total measurement time:'}\x1b[0m${`${totalTime} ms`.padStart(tableWidth - 'Total measurement time:'.length)}\n` +
-      `\x1b[33m${'═'.repeat(tableWidth)}\x1b[0m\n` +
-      `\n` +
-      `\x1b[1mLatency breakdown\x1b[0m\n` +
-      `\x1b[33m${'━'.repeat(tableWidth)}\x1b[0m\n` +
-      `\x1b[32m${'Server execution time:'}\x1b[0m${`${serverTime} ms`.padStart(tableWidth - 'Server execution time:'.length)}\n` +
-      `\x1b[32m${'Network latency (RTT):'}\x1b[0m${`${rtt} ms`.padStart(tableWidth - 'Network latency (RTT):'.length)}\n` +
-      `\x1b[32m${'Driver execution time:'}\x1b[0m${`${driverTime} ms`.padStart(tableWidth - 'Driver execution time:'.length)}\n` +
-      `\x1b[33m${'═'.repeat(tableWidth)}\x1b[0m\n`;
-   console.log(report);
+
+   function paintMeasure(text) {
+      const value = String(text);
+      const match = /^(-?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)(.*)$/i.exec(value);
+      if (!match)
+         return paintRole('measure', value, tableStyle);
+      if (!match[2])
+         return paintRole('measure', match[1], tableStyle);
+      return paintRole('measure', match[1], tableStyle) + paintRole('unit', match[2], tableStyle);
+   }
+
+   renderTable([
+      {
+         "title": 'metrics',
+         "rows": [
+            ['Host', hostname],
+            ['Process', procType],
+            ['Role', role],
+            ['Cloud provider', provider],
+            ['Cloud region', region],
+            ['Availability zone', availabilityZone],
+            ['Disk state', diskState],
+            ['Workload type', workloadType],
+            ['Node type', nodeType],
+            ['Timestamp', timestamp],
+            ['Delay factor (slowms)', paintMeasure(`${slowms} ms`)],
+            ['Total measurement time', paintMeasure(`${totalTime} ms`)]
+         ]
+      },
+      {
+         "title": 'latency',
+         "rows": [
+            ['Server execution time', paintMeasure(`${serverTime} ms`)],
+            ['Network latency (RTT)', paintMeasure(`${rtt} ms`)],
+            ['Driver execution time', paintMeasure(`${driverTime} ms`)]
+         ]
+      }
+   ], tableStyle);
 })();
 
 // EOF
