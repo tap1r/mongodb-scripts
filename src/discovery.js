@@ -1,8 +1,8 @@
 (async() => {
    /*
     *  Name: "discovery.js"
-    *  Version: "0.3.0"
-    *  Description: "Topology discovery and a serial per-member dbstats profile"
+    *  Version: "0.3.1"
+    *  Description: "Topology discovery and a serial per-member hello example"
     *  Disclaimer: "https://raw.githubusercontent.com/tap1r/mongodb-scripts/master/DISCLAIMER.md"
     *  Authors: ["tap1r <luke.prochazka@gmail.com>"]
     *  Guide: "https://raw.githubusercontent.com/tap1r/mongodb-scripts/master/mongosh-scripting-guide.md"
@@ -21,10 +21,12 @@
     *  - only supports driver URI parameters, some driver options may not be supported
     *  - WARNING: debugging may leak credentials
     *
-    *  0.3.0 walks topology.members serially, direct to each mongod,
-    *  secondaries and hidden members first. Each host await load()s
-    *  dbstats.js in module mode. The member result is
-    *  { ok, host, role, name, payload, warnings, error }.
+    *  0.3.1 walks topology.members serially, direct to each mongod,
+    *  secondaries and hidden members first. The example job is
+    *  memberHello.js: a hello identity, no topology walk. The member
+    *  result is { ok, host, role, name, payload, warnings, error }.
+    *  0.3.0 loaded dbstats.js on each host. That contract carries its own
+    *  topology walk.
     *
     *  TBA:
     *  - Additional command profiles (autoCompact is the next per-member job)
@@ -587,12 +589,11 @@
       return dirs;
    }
 
-   function findDbstatsScript() {
+   function findScript(name) {
       /*
        *  Same search as dbstats uses for mdblib, plus the CLI script directory
-       *  so `mongosh -f src/discovery.js` finds src/dbstats.js.
+       *  so `mongosh -f src/discovery.js` finds a sibling script.
        */
-      const name = 'dbstats.js';
       const dirs = [];
       const add = (dir) => {
          if (typeof dir === 'string' && dir.length > 0 && !dirs.includes(dir)) dirs.push(dir);
@@ -605,13 +606,13 @@
       cliScriptDirs().forEach(add);
       const fsys = (typeof fs !== 'undefined') ? fs : null;
       if (!fsys || typeof fsys.existsSync !== 'function') {
-         throw new Error('discovery.js: fs.existsSync is required to find dbstats.js');
+         throw new Error(`discovery.js: fs.existsSync is required to find ${name}`);
       }
       for (let i = 0; i < dirs.length; i++) {
          const full = `${String(dirs[i]).replace(/[\\/]$/, '')}/${name}`;
          if (fsys.existsSync(full)) return full;
       }
-      throw new Error('discovery.js: dbstats.js not found in MDBLIB, ~/.mongodb, the working directory, or the discovery.js directory');
+      throw new Error(`discovery.js: ${name} not found in MDBLIB, ~/.mongodb, the working directory, or the discovery.js directory`);
    }
 
    async function settle(value) {
@@ -638,8 +639,9 @@
       /*
        *  Pin one mongod. connect() returns a new Database.
        *  Save the shell db first: withChildSession records whatever db is
-       *  current, and the first dbstats load fills sessionSnapshot from db.
-       *  withChildSession exists only after that load brings in mdblib.
+       *  current. A loaded script that pulls in mdblib fills sessionSnapshot
+       *  from db. withChildSession exists only after that library loads.
+       *  memberHello.js does not load it.
        */
       const parentDb = (typeof db !== 'undefined') ? db : null;
       const uri = buildConnectionURI({ "host": host, "targetType": "mongod" });
@@ -753,37 +755,19 @@
       return rows.map(row => row.member);
    }
 
-   async function withMeasurementOptions(fn) {
+   function readMemberHello(loaded) {
       /*
-       *  Module load must not print jsonOut, and must not fan out again.
-       *  Do not declare options: an --eval var options is the shell global.
-       *  A dbstats-options.jsonc filter still applies under this overlay.
+       *  mongosh load() returns true. memberHello.js publishes the identity
+       *  on globalThis because an async IIFE is strict.
        */
-      const had = typeof options !== 'undefined';
-      const previous = had ? options : undefined;
-      const base = (previous && typeof previous === 'object' && !Array.isArray(previous)) ? previous : {};
-      const output = (base.output && typeof base.output === 'object' && !Array.isArray(base.output)) ? base.output : {};
-      const topology = (base.topology && typeof base.topology === 'object' && !Array.isArray(base.topology)) ? base.topology : {};
-      options = {
-         ...base,
-         "output": { ...output, "format": 'tabular' },
-         "topology": { ...topology, "discover": false }
-      };
-      try {
-         return await fn();
-      } finally {
-         if (had) options = previous;
-         else options = undefined;
-      }
+      if (loaded && typeof loaded === 'object') return loaded;
+      const published = (typeof globalThis !== 'undefined') ? globalThis.__memberHelloLast : undefined;
+      if (published && typeof published === 'object') return published;
+      return null;
    }
 
-   function readDbstatsContract(loaded) {
-      if (loaded && typeof loaded === 'object') return loaded;
-      if (typeof __dbstatsLastContract !== 'undefined'
-         && __dbstatsLastContract && typeof __dbstatsLastContract === 'object') {
-         return __dbstatsLastContract;
-      }
-      return null;
+   function clearMemberHello() {
+      if (typeof globalThis !== 'undefined') globalThis.__memberHelloLast = undefined;
    }
 
    function memberResult(member, ok, payload, warnings, error) {
@@ -807,16 +791,14 @@
             } catch (e) {
                warnings.push({ "code": 'hello', "message": errorText(e) });
             }
-            return await withMeasurementOptions(async () => {
-               __dbstatsLastContract = undefined;
-               const loaded = await load(scriptPath);
-               const contract = readDbstatsContract(loaded);
-               __dbstatsLastContract = undefined;
-               return contract;
-            });
+            clearMemberHello();
+            const loaded = await load(scriptPath);
+            const identity = readMemberHello(loaded);
+            clearMemberHello();
+            return identity;
          });
          if (!payload || typeof payload !== 'object') {
-            return memberResult(member, false, null, warnings, 'dbstats.js returned no contract');
+            return memberResult(member, false, null, warnings, 'memberHello.js returned no result');
          }
          const contractWarnings = Array.isArray(payload.warnings) ? payload.warnings : [];
          return memberResult(member, true, payload, warnings.concat(contractWarnings), null);
@@ -850,11 +832,11 @@
 
    async function main() {
       /*
-       *  Discover the topology, then measure each data member with dbstats.
+       *  Discover the topology, then run memberHello.js on each data member.
        *  Serial, direct, secondaries first. mongos and CSRS are not targets.
        *  Standalone and load-balanced types stay TBA.
        */
-      const scriptPath = findDbstatsScript();
+      const scriptPath = findScript('memberHello.js');
       const topology = discoverTopology();
       const members = await orderDataMembers(topology.members);
       const results = { "members": [] };
