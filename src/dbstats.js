@@ -1,6 +1,6 @@
 /*
  *  Name: "dbstats.js"
- *  Version: "1.2.21"
+ *  Version: "1.2.22"
  *  Description: "DB storage stats uber script"
  *  Disclaimer: "https://raw.githubusercontent.com/tap1r/mongodb-scripts/master/DISCLAIMER.md"
  *  Authors: ["tap1r <luke.prochazka@gmail.com>"]
@@ -12,7 +12,7 @@
 // Usage: mongosh [connection options] --quiet [--eval 'var options = {...};'] [-f|--file] </path/to/>dbstats.js
 // Overlay: dbstats-options.jsonc (cwd, --file dir, $MDBLIB, ~/.mongodb). Missing default is silent.
 // Explicit path: var optionsFile = "PATH". --eval var options overlays the file.
-// load('dbstats.js') gathers quietly and returns the JSON contract (await the load() Promise).
+// load('dbstats.js') gathers quietly. mongosh load() returns true; the contract is __dbstatsLastContract.
 
 /*
  *  options = {
@@ -152,7 +152,7 @@
  */
 
 (() => {
-   const __script = { "name": "dbstats.js", "version": "1.2.21" };
+   const __script = { "name": "dbstats.js", "version": "1.2.22" };
    __dbstatsScriptStarted = Date.now();
    if (typeof __lib === 'undefined') {
       /*
@@ -2001,7 +2001,7 @@
       const payload = {
          "ok": 1,
          "name": 'dbstats.js',
-         "version": '1.2.21',
+         "version": '1.2.22',
          "generatedAt": new Date(),
          "hostname": dbStats.hostname || null,
          "proc": dbStats.proc || null,
@@ -4499,7 +4499,10 @@
       console.log('');
    }
 
-   return await main();
+   const __dbstatsContract = await main();
+   // mongosh load() awaits the file and returns true. Callers read this.
+   __dbstatsLastContract = __dbstatsContract;
+   return __dbstatsContract;
 })();
 
 // EOF
