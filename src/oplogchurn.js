@@ -1,6 +1,6 @@
 /*
  *  Name: "oplogchurn.js"
- *  Version: "0.6.2"
+ *  Version: "0.7.0"
  *  Description: "measure current oplog churn rate"
  *  Disclaimer: "https://raw.githubusercontent.com/tap1r/mongodb-scripts/master/DISCLAIMER.md"
  *  Authors: ["tap1r <luke.prochazka@gmail.com>"]
@@ -21,7 +21,7 @@
     *  Load helper mdblib.js (https://github.com/tap1r/mongodb-scripts/blob/master/src/mdblib.js)
     *  Save libs to the $MDBLIB or valid search path
     */
-   const __script = { "name": "oplogchurn.js", "version": "0.6.2" };
+   const __script = { "name": "oplogchurn.js", "version": "0.7.0" };
    if (typeof __lib === 'undefined') {
       /*
        *  Load helper library mdblib.js
@@ -71,11 +71,6 @@
    // set interval in hours
    if (typeof intervalHrs === 'undefined') intervalHrs = 1;
 
-   // formatting preferences
-   if (typeof termWidth === 'undefined') termWidth = 62;
-   if (typeof columnWidth === 'undefined') columnWidth = 25;
-   if (typeof rowHeader === 'undefined') rowHeader = 36;
-
    // connection preferences
    if (typeof readPref === 'undefined') {
       readPref = (hello().secondary === false)
@@ -97,8 +92,49 @@
       return `${n} hr${n === 1 ? '' : 's'}`;
    }
 
-   function padCol(value) {
-      return String(value).padStart(columnWidth);
+   function paintMeasure(text) {
+      const value = String(text);
+      const match = /^(-?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)(.*)$/i.exec(value);
+      if (!match)
+         return paintRole('measure', value, tableStyle);
+      if (!match[2])
+         return paintRole('measure', match[1], tableStyle);
+      return paintRole('measure', match[1], tableStyle) + paintRole('unit', match[2], tableStyle);
+   }
+
+   function paintSample(text) {
+      return text === 'N/A' ? paintRole('off', 'N/A', tableStyle) : paintMeasure(text);
+   }
+
+   function printReport(report) {
+      renderTable([
+         {
+            "title": 'host',
+            "rows": [
+               ['Hostname', report.hostname],
+               ['dbPath', report.dbPath]
+            ]
+         },
+         {
+            "title": 'window',
+            "rows": [
+               ['Start time', report.start],
+               ['End time', report.end],
+               ['Requested interval', paintSample(report.requested)],
+               ['Observed interval', paintSample(report.observed)],
+               ['Average oplog compression ratio', paintSample(report.ratio)],
+               ['Interval document count', paintSample(report.docs)],
+               ['Interval data size', paintSample(report.dataSize)],
+               ['Estimated interval storage size', paintSample(report.storageSize)]
+            ]
+         },
+         {
+            "title": 'churn',
+            "rows": [
+               ['Estimated current oplog data churn', paintSample(report.churn)]
+            ]
+         }
+      ], tableStyle);
    }
 
    function oplogCompression(stats) {
@@ -153,7 +189,7 @@
          "allowDiskUse": true,
          "cursor": { "batchSize": 0 },
          "readConcern": { "level": "local" },
-         "comment": "Calculating oplog size via oplogchurn.js v0.6.2"
+         "comment": "Calculating oplog size via oplogchurn.js v0.7.0"
       };
       // Per-command RP only — setReadPref reconnects mongosh and is denied on Atlas shared tiers.
       options.readPreference = { "mode": readPref };
@@ -212,24 +248,19 @@
          ? `${scaled.format(opSize / ratio / churnHrs)}/hr`
          : 'N/A';
 
-      // Print results
-      console.log('\n');
-      console.log(`[y]${'═'.repeat(termWidth)}[/]`);
-      console.log(`[g]Hostname:[/] ${hostname.padStart(termWidth - 'Hostname: '.length)}`);
-      console.log(`[g]dbPath:[/] ${dbPath.padStart(termWidth - 'dbPath: '.length)}`);
-      console.log(`[y]${'━'.repeat(termWidth)}[/]`);
-      console.log(`[g]${'Start time:'.padEnd(rowHeader)}[/] ${d1.padStart(columnWidth)}`);
-      console.log(`[g]${'End time:'.padEnd(rowHeader)}[/] ${d2.padStart(columnWidth)}`);
-      console.log(`[g]${'Requested interval:'.padEnd(rowHeader)}[/] ${formatHrs(intervalHrs).padStart(columnWidth)}`);
-      console.log(`[g]${'Observed interval:'.padEnd(rowHeader)}[/] ${padCol(sampleOk ? formatHrs(observedHrs) : 'N/A')}`);
-      console.log(`[g]${'Average oplog compression ratio:'.padEnd(rowHeader)}[/] ${padCol(ratioLabel)}`);
-      console.log(`[g]${'Interval document count:'.padEnd(rowHeader)}[/] ${padCol(sampleOk ? docs : 'N/A')}`);
-      console.log(`[g]${'Interval data size:'.padEnd(rowHeader)}[/] ${padCol(intervalDataSize)}`);
-      console.log(`[g]${'Estimated interval storage size:'.padEnd(rowHeader)}[/] ${padCol(intervalStorageSize)}`);
-      console.log(`[y]${'━'.repeat(termWidth)}[/]`);
-      console.log(`[g]${'Estimated current oplog data churn:'.padEnd(rowHeader)}[/] ${padCol(oplogChurn)}`);
-      console.log(`[y]${'═'.repeat(termWidth)}[/]`);
-      console.log('\n');
+      printReport({
+         "hostname": hostname,
+         "dbPath": dbPath,
+         "start": d1,
+         "end": d2,
+         "requested": formatHrs(intervalHrs),
+         "observed": sampleOk ? formatHrs(observedHrs) : 'N/A',
+         "ratio": ratioLabel,
+         "docs": sampleOk ? docs : 'N/A',
+         "dataSize": intervalDataSize,
+         "storageSize": intervalStorageSize,
+         "churn": oplogChurn
+      });
    }
 
    if (!isReplSet()) {
