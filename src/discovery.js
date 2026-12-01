@@ -1,8 +1,8 @@
 (async() => {
    /*
     *  Name: "discovery.js"
-    *  Version: "0.2.4"
-    *  Description: "Topology discovery with directed command execution"
+    *  Version: "0.3.0"
+    *  Description: "Topology discovery and a serial per-member dbstats profile"
     *  Disclaimer: "https://raw.githubusercontent.com/tap1r/mongodb-scripts/master/DISCLAIMER.md"
     *  Authors: ["tap1r <luke.prochazka@gmail.com>"]
     *  Guide: "https://raw.githubusercontent.com/tap1r/mongodb-scripts/master/mongosh-scripting-guide.md"
@@ -11,8 +11,8 @@
     *  Legacy archive line: v0.2.1 is the snapshot for this script. mongosh-only
     *  (async IIFE, named capture groups; incompatible with legacy mongo). Still
     *  the demarked version for the whole-tree freeze. Further feature work
-    *  (cmd profiles, standalone/LB/arbiters, pool/jitter/cancel) targets
-    *  mongosh; see ROADMAP.md → Legacy mongo shell retirement.
+    *  (autoCompact profile, standalone/LB/arbiters, pool/jitter/cancel)
+    *  targets mongosh; see ROADMAP.md → Legacy mongo shell retirement.
     *
     *  Notes:
     *  - mongosh only. Do not top-level-await this IIFE.
@@ -21,14 +21,18 @@
     *  - only supports driver URI parameters, some driver options may not be supported
     *  - WARNING: debugging may leak credentials
     *
+    *  0.3.0 walks topology.members serially, direct to each mongod,
+    *  secondaries and hidden members first. Each host await load()s
+    *  dbstats.js in module mode. The member result is
+    *  { ok, host, role, name, payload, warnings, error }.
+    *
     *  TBA:
-    *  - Create plugable cmd execution / cmd profiles
+    *  - Additional command profiles (autoCompact is the next per-member job)
     *  - Add standalone host discovery
     *  - Add LoadBalanced topology type
-    *  - Add support for arbiters
-    *  - Execute all tasks in serial only
-    *  - Execute all tasks on shards in parallel serially per shard
-    *  - Execute all tasks in a limited pool in parallel
+    *  - Add support for arbiters as targets
+    *  - Execute shards in parallel, serial per shard
+    *  - Execute tasks in a limited pool
     *  - Add jitter/variance to task execution (random delays)
     *  - Add task cancellation if connection times out
     *  - Add option to target replSet primary or secondaries only
@@ -540,13 +544,286 @@
       }, options);
    }
 
-   // async function dbstats(client /*, options*/) {
-   //    const db = client;
-   //    const options = { "output": { "format": "json" } };
-   //    let dbStats;
-   //    // load('dbstats.js');
-   //    return await dbStats();
-   // }
+   function errorText(e) {
+      if (e == null) return 'unknown error';
+      return e.errmsg ?? e.message ?? String(e);
+   }
+
+   function dirOf(file) {
+      const s = String(file || '');
+      const slash = Math.max(s.lastIndexOf('/'), s.lastIndexOf('\\'));
+      if (slash < 0) return '.';
+      if (slash === 0) return '/';
+      return s.slice(0, slash);
+   }
+
+   function cliScriptDirs() {
+      /*
+       *  Directory of the CLI -f/--file (or positional *.js), plus this
+       *  file's directory while load() or --file is evaluating it.
+       */
+      const dirs = [];
+      const add = (dir) => {
+         if (typeof dir === 'string' && dir.length > 0 && !dirs.includes(dir)) dirs.push(dir);
+      };
+      const argv = (typeof process !== 'undefined' && Array.isArray(process.argv)) ? process.argv : [];
+      for (let i = 2; i < argv.length; i++) {
+         const a = String(argv[i]);
+         let file = '';
+         if (a === '-f' || a === '--file') {
+            if (i + 1 < argv.length) file = String(argv[++i]);
+         } else if (a.startsWith('--file=')) {
+            file = a.slice(7);
+         } else if (a === '--eval') {
+            i++;
+         } else if (a.startsWith('--eval=') || a.startsWith('-')) {
+            continue;
+         } else if (/\.(js|mongodb)$/i.test(a)) {
+            file = a;
+         }
+         if (file) add(dirOf(file));
+      }
+      if (typeof __dirname === 'string') add(__dirname);
+      return dirs;
+   }
+
+   function findDbstatsScript() {
+      /*
+       *  Same search as dbstats uses for mdblib, plus the CLI script directory
+       *  so `mongosh -f src/discovery.js` finds src/dbstats.js.
+       */
+      const name = 'dbstats.js';
+      const dirs = [];
+      const add = (dir) => {
+         if (typeof dir === 'string' && dir.length > 0 && !dirs.includes(dir)) dirs.push(dir);
+      };
+      if (typeof process !== 'undefined' && process.env) {
+         add(process.env.MDBLIB);
+         if (process.env.HOME) add(`${process.env.HOME}/.mongodb`);
+      }
+      add('.');
+      cliScriptDirs().forEach(add);
+      const fsys = (typeof fs !== 'undefined') ? fs : null;
+      if (!fsys || typeof fsys.existsSync !== 'function') {
+         throw new Error('discovery.js: fs.existsSync is required to find dbstats.js');
+      }
+      for (let i = 0; i < dirs.length; i++) {
+         const full = `${String(dirs[i]).replace(/[\\/]$/, '')}/${name}`;
+         if (fsys.existsSync(full)) return full;
+      }
+      throw new Error('discovery.js: dbstats.js not found in MDBLIB, ~/.mongodb, the working directory, or the discovery.js directory');
+   }
+
+   async function settle(value) {
+      if (value && typeof value.then === 'function') return await value;
+      return value;
+   }
+
+   function clearSessionSnapshot() {
+      if (typeof sessionSnapshot !== 'function') return;
+      sessionSnapshot.cached = null;
+      sessionSnapshot.helloDoc = null;
+      sessionSnapshot.serverVerParsed = null;
+      sessionSnapshot.serverVerString = null;
+   }
+
+   async function closeOpened(mongo) {
+      if (!mongo || typeof mongo.close !== 'function') return;
+      try {
+         await settle(mongo.close());
+      } catch (_) { /* already closed */ }
+   }
+
+   async function withDirectMember(host, fn) {
+      /*
+       *  Pin one mongod. connect() returns a new Database.
+       *  Save the shell db first: withChildSession records whatever db is
+       *  current, and the first dbstats load fills sessionSnapshot from db.
+       *  withChildSession exists only after that load brings in mdblib.
+       */
+      const parentDb = (typeof db !== 'undefined') ? db : null;
+      const uri = buildConnectionURI({ "host": host, "targetType": "mongod" });
+      let opened = null;
+      let mongo = null;
+      let usedChildSession = false;
+      try {
+         opened = await settle(connect(uri));
+         if (parentDb) db = parentDb;
+         mongo = (opened && typeof opened.getMongo === 'function') ? opened.getMongo() : null;
+         mongo = await settle(mongo);
+         if (typeof withChildSession === 'function' && mongo && typeof mongo.getDB === 'function') {
+            usedChildSession = true;
+            return await withChildSession(mongo, fn);
+         }
+         const childDb = (mongo && parentDb && typeof mongo.getDB === 'function')
+            ? mongo.getDB(parentDb.getName())
+            : opened;
+         db = childDb;
+         clearSessionSnapshot();
+         try {
+            return await fn();
+         } finally {
+            if (parentDb) db = parentDb;
+            clearSessionSnapshot();
+            if (typeof __collStatsOnMongos !== 'undefined') __collStatsOnMongos = undefined;
+         }
+      } finally {
+         if (parentDb) db = parentDb;
+         if (!usedChildSession) clearSessionSnapshot();
+         await closeOpened(mongo);
+      }
+   }
+
+   async function readHello() {
+      let doc;
+      if (typeof db.hello === 'function') doc = db.hello();
+      else doc = db.adminCommand({ "hello": 1 });
+      doc = await settle(doc);
+      return (doc && typeof doc === 'object') ? doc : {};
+   }
+
+   function roleFromHello(doc) {
+      if (!doc || typeof doc !== 'object') return { "role": '', "arbiter": false };
+      if (doc.arbiterOnly === true) return { "role": 'ARBITER', "arbiter": true };
+      if (doc.hidden === true) return { "role": 'HIDDEN', "arbiter": false };
+      if (doc.secondary === true) return { "role": 'SECONDARY', "arbiter": false };
+      if (doc.isWritablePrimary === true || doc.ismaster === true) return { "role": 'PRIMARY', "arbiter": false };
+      return { "role": '', "arbiter": false };
+   }
+
+   function memberSortRank(role) {
+      const r = String(role || '').toUpperCase();
+      if (r === 'SECONDARY' || r === 'HIDDEN') return 0;
+      if (r === 'PRIMARY') return 2;
+      return 1;
+   }
+
+   function noteHello(member, doc, warnings) {
+      const me = (doc && doc.me != null) ? String(doc.me).trim() : '';
+      const host = member && member.host ? String(member.host).trim() : '';
+      if (me && host && me !== host) {
+         warnings.push({
+            "code": 'helloMe',
+            "message": `hello().me is ${me} for ${host}`
+         });
+      }
+      const writable = !!(doc && (doc.isWritablePrimary === true || doc.ismaster === true));
+      const role = String((member && member.role) || '').toUpperCase();
+      if (writable && (role === 'SECONDARY' || role === 'HIDDEN')) {
+         warnings.push({
+            "code": 'writablePrimary',
+            "message": `pinned ${role} ${host} is the writable primary`
+         });
+      }
+   }
+
+   async function orderDataMembers(members) {
+      /*
+       *  Secondaries and hidden members, then other roles, then the primary.
+       *  Seed lists have no role: a direct hello sets it and skips arbiters.
+       *  A failed probe keeps the member so the profile records the error.
+       */
+      const list = Array.isArray(members) ? members : [];
+      const rows = [];
+      for (let i = 0; i < list.length; i++) {
+         const member = list[i] || {};
+         const host = member.host ? String(member.host).trim() : '';
+         if (!host) continue;
+         let role = member.role ? String(member.role) : '';
+         if (role.toUpperCase() === 'ARBITER') continue;
+         if (!role) {
+            try {
+               const doc = await withDirectMember(host, readHello);
+               const probed = roleFromHello(doc);
+               if (probed.arbiter) continue;
+               role = probed.role;
+            } catch (_) {
+               role = '';
+            }
+         }
+         rows.push({
+            "member": { "name": member.name || '', "host": host, "role": role },
+            "index": i
+         });
+      }
+      rows.sort((a, b) => {
+         const d = memberSortRank(a.member.role) - memberSortRank(b.member.role);
+         return d !== 0 ? d : a.index - b.index;
+      });
+      return rows.map(row => row.member);
+   }
+
+   async function withMeasurementOptions(fn) {
+      /*
+       *  Module load must not print jsonOut, and must not fan out again.
+       *  Do not declare options: an --eval var options is the shell global.
+       *  A dbstats-options.jsonc filter still applies under this overlay.
+       */
+      const had = typeof options !== 'undefined';
+      const previous = had ? options : undefined;
+      const base = (previous && typeof previous === 'object' && !Array.isArray(previous)) ? previous : {};
+      const output = (base.output && typeof base.output === 'object' && !Array.isArray(base.output)) ? base.output : {};
+      const topology = (base.topology && typeof base.topology === 'object' && !Array.isArray(base.topology)) ? base.topology : {};
+      options = {
+         ...base,
+         "output": { ...output, "format": 'tabular' },
+         "topology": { ...topology, "discover": false }
+      };
+      try {
+         return await fn();
+      } finally {
+         if (had) options = previous;
+         else options = undefined;
+      }
+   }
+
+   function readDbstatsContract(loaded) {
+      if (loaded && typeof loaded === 'object') return loaded;
+      if (typeof __dbstatsLastContract !== 'undefined'
+         && __dbstatsLastContract && typeof __dbstatsLastContract === 'object') {
+         return __dbstatsLastContract;
+      }
+      return null;
+   }
+
+   function memberResult(member, ok, payload, warnings, error) {
+      return {
+         "ok": ok === true,
+         "host": member.host,
+         "role": member.role || '',
+         "name": member.name || '',
+         "payload": payload,
+         "warnings": Array.isArray(warnings) ? warnings : [],
+         "error": error
+      };
+   }
+
+   async function profileMember(member, scriptPath) {
+      const warnings = [];
+      try {
+         const payload = await withDirectMember(member.host, async () => {
+            try {
+               noteHello(member, await readHello(), warnings);
+            } catch (e) {
+               warnings.push({ "code": 'hello', "message": errorText(e) });
+            }
+            return await withMeasurementOptions(async () => {
+               __dbstatsLastContract = undefined;
+               const loaded = await load(scriptPath);
+               const contract = readDbstatsContract(loaded);
+               __dbstatsLastContract = undefined;
+               return contract;
+            });
+         });
+         if (!payload || typeof payload !== 'object') {
+            return memberResult(member, false, null, warnings, 'dbstats.js returned no contract');
+         }
+         const contractWarnings = Array.isArray(payload.warnings) ? payload.warnings : [];
+         return memberResult(member, true, payload, warnings.concat(contractWarnings), null);
+      } catch (e) {
+         return memberResult(member, false, null, warnings, errorText(e));
+      }
+   }
 
    async function dbList(client, options) {
       return client.getSiblingDB('admin').runCommand({ "listDatabases": 1, "nameOnly": false }, options).databases;
@@ -573,36 +850,17 @@
 
    async function main() {
       /*
-       *  Discover topology type:
-       *  - mongos
-       *  - shards
-       *  - replset
-       *
-       *  Execute mongos/shard/mongod specific commands
+       *  Discover the topology, then measure each data member with dbstats.
+       *  Serial, direct, secondaries first. mongos and CSRS are not targets.
+       *  Standalone and load-balanced types stay TBA.
        */
-
-      /*
-       *  TODO:
-       *  - Add support for standalone and loadbalanced types
-       */
-
-      // get topology
+      const scriptPath = findDbstatsScript();
       const topology = discoverTopology();
-      const results = {};
-      // const tasks = [];
-      // Execute all tasks in parallel
-      // results = await Promise.allSettled(tasks.map(({ target = {}, fn = () => {} }) => executeRemote(target, fn)));
-
-      // execute commands
-      if (topology.type === 'sharded') {
-         results.mongos = await execAll(topology.mongos, mongosCmd, { "targetType": "mongos", "readPreference": "nearest" });
-         results.csrs = await execAll(topology.csrs, csrsCmd, { "targetType": "csrs", "readPreference": "primaryPreferred" });
-         results.csrsHosts = await execAll(topology.csrsHosts, csrsHostCmd, { "targetType": "mongod", "readPreference": "primaryPreferred" });
-         results.shards = await execAll(topology.shards, shardCmd, { "targetType": "shard", "readPreference": "primaryPreferred" });
+      const members = await orderDataMembers(topology.members);
+      const results = { "members": [] };
+      for (let i = 0; i < members.length; i++) {
+         results.members.push(await profileMember(members[i], scriptPath));
       }
-      // results.replSet = await execAll(topology.replSet, rsCmd, { "targetType": "replSet", "readPreference": "primaryPreferred" });
-      results.members = await execAll(topology.members, memberCmd, { "targetType": "mongod", "readPreference": "nearest" });
-
       return { topology, results };
    }
 
