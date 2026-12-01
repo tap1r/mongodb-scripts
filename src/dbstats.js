@@ -1,6 +1,6 @@
 /*
  *  Name: "dbstats.js"
- *  Version: "1.2.20"
+ *  Version: "1.2.21"
  *  Description: "DB storage stats uber script"
  *  Disclaimer: "https://raw.githubusercontent.com/tap1r/mongodb-scripts/master/DISCLAIMER.md"
  *  Authors: ["tap1r <luke.prochazka@gmail.com>"]
@@ -152,7 +152,7 @@
  */
 
 (() => {
-   const __script = { "name": "dbstats.js", "version": "1.2.20" };
+   const __script = { "name": "dbstats.js", "version": "1.2.21" };
    __dbstatsScriptStarted = Date.now();
    if (typeof __lib === 'undefined') {
       /*
@@ -747,6 +747,10 @@
       );
       mark('collStats', { "n": collTotal, concurrency });
 
+      // Index rows exist. Summary returns before this. The flag is identity;
+      // formatCompaction still requires the 50% index helper.
+      await annotateShardKeyIndexes(dbPath);
+
       dbPath.databases = stableSort(dbPath.databases, sortBy('db'));
       rollupDbPath(dbPath, dbPath.databases);
       rollupDbPathFree(dbPath);
@@ -921,6 +925,294 @@
 
    function catalogName(collection = {}) {
       return String(collection.name || '').replace(/\s*\((unauthorized|unavailable)\)\s*$/, '');
+   }
+
+   function finiteKeyNumber(value) {
+      if (typeof value === 'number') return Number.isFinite(value) ? value : null;
+      if (value && typeof value.toNumber === 'function') {
+         const n = value.toNumber();
+         return typeof n === 'number' && Number.isFinite(n) ? n : null;
+      }
+      return null;
+   }
+
+   function shardKeyElementEqual(a, b) {
+      /*
+       *  Simple BSON compare for index directions. 1 and 1.0 match.
+       *  1 and -1 do not. "hashed" stays a string.
+       */
+      const na = finiteKeyNumber(a);
+      const nb = finiteKeyNumber(b);
+      if (na != null || nb != null) return na === nb;
+      return a === b;
+   }
+
+   function shardKeyPatternIsHashed(shardKey) {
+      return Object.keys(shardKey || {}).some(field => shardKey[field] === 'hashed');
+   }
+
+   function shardKeyIsPrefix(indexKey, shardKey) {
+      /*
+       *  shardKey.isPrefixOf(indexKey): same field names, in order, and the
+       *  same BSON values. {a: 1} is not a prefix of {a: -1} or {a: "hashed"}.
+       */
+      const shardFields = Object.keys(shardKey || {});
+      if (!shardFields.length) return false;
+      const indexFields = Object.keys(indexKey || {});
+      if (indexFields.length < shardFields.length) return false;
+      for (let i = 0; i < shardFields.length; i++) {
+         if (indexFields[i] !== shardFields[i]) return false;
+         if (!shardKeyElementEqual(indexKey[indexFields[i]], shardKey[shardFields[i]])) return false;
+      }
+      return true;
+   }
+
+   function collationIsEmpty(collation) {
+      if (collation == null) return true;
+      if (typeof collation !== 'object' || Array.isArray(collation)) return false;
+      return Object.keys(collation).length === 0;
+   }
+
+   function indexSupportsShardKey(entry, shardKey, requireSingleKey) {
+      /*
+       *  isCompatibleWithShardKey. Partial, sparse, and any non-empty
+       *  collation are out. requireSingleKey rejects multikey.
+       */
+      const spec = entry && entry.spec;
+      if (!spec || !spec.key || typeof spec.key !== 'object' || Array.isArray(spec.key)) return false;
+      if (entry.ready === false) return false;
+      if (spec.partialFilterExpression != null) return false;
+      if (spec.sparse === true) return false;
+      if (!shardKeyIsPrefix(spec.key, shardKey)) return false;
+      if (!collationIsEmpty(spec.collation)) return false;
+      if (entry.multikey === true) return requireSingleKey !== true;
+      return true;
+   }
+
+   function clusteredFieldName(clusteredIndex) {
+      /*
+       *  clusteredIndex: true is the legacy {_id: 1} form.
+       */
+      if (clusteredIndex === true) return '_id';
+      if (!clusteredIndex || typeof clusteredIndex !== 'object' || Array.isArray(clusteredIndex)) return null;
+      const key = clusteredIndex.key;
+      if (!key || typeof key !== 'object' || Array.isArray(key)) return null;
+      const fields = Object.keys(key);
+      return fields.length === 1 ? fields[0] : null;
+   }
+
+   function clusteredCoversShardKey(clusteredIndex, shardKey) {
+      /*
+       *  matchesClusterKey. One numeric shard-key field, same name as the
+       *  cluster key. Direction is not compared. "hashed" does not match.
+       */
+      const field = clusteredFieldName(clusteredIndex);
+      if (!field) return false;
+      const shardFields = Object.keys(shardKey || {});
+      if (shardFields.length !== 1 || shardFields[0] !== field) return false;
+      return finiteKeyNumber(shardKey[field]) != null;
+   }
+
+   function hashedShardKeyIndexIsDroppable() {
+      /*
+       *  Hashed shard-key indexes may be dropped from 6.0.12, 7.0.3, and
+       *  8.0 on. Test the major before the patch: 7.0.0 is not 6.0.12.
+       *  5.0.22 is outside the FCV 6 gate, so this helper never sees it.
+       */
+      if (typeof serverVer !== 'function') return false;
+      if (serverVer(8)) return true;
+      if (serverVer(7)) return serverVer('7.0.3');
+      if (serverVer(6)) return serverVer('6.0.12');
+      return false;
+   }
+
+   function lastShardKeyIndexNames(entries, shardKey, clusteredIndex) {
+      /*
+       *  isLastNonHiddenRangedShardKeyIndex. The candidate may be multikey
+       *  or hidden. An alternative is another ready, non-hidden index.
+       *  7.0+ requires that alternative to be single-key. 6.0 still counts
+       *  a multikey prefix, and dropIndexes accepts the drop.
+       *  A clustered cluster-key match is an alternative for every index,
+       *  so no secondary is last. A droppable hashed key marks nothing.
+       */
+      if (!shardKey || typeof shardKey !== 'object') return [];
+      if (shardKeyPatternIsHashed(shardKey) && hashedShardKeyIndexIsDroppable()) return [];
+      if (clusteredCoversShardKey(clusteredIndex, shardKey)) return [];
+      const list = Array.isArray(entries) ? entries : [];
+      const requireSingleKey = typeof serverVer === 'function' && serverVer(7);
+      const names = [];
+      for (const entry of list) {
+         const name = entry && entry.spec && entry.spec.name;
+         if (typeof name !== 'string' || !name) continue;
+         if (entry.ready === false) continue;
+         if (!indexSupportsShardKey(entry, shardKey, false)) continue;
+         const alternative = list.some(other => {
+            if (!other || !other.spec || other.spec.name === name) return false;
+            if (other.ready === false) return false;
+            if (other.spec.hidden === true) return false;
+            return indexSupportsShardKey(other, shardKey, requireSingleKey);
+         });
+         if (!alternative) names.push(name);
+      }
+      return names;
+   }
+
+   function catalogIndexEntry(row) {
+      if (!row || !row.spec || typeof row.spec !== 'object') return null;
+      if (!row.spec.key || typeof row.spec.key !== 'object' || Array.isArray(row.spec.key)) return null;
+      return {
+         "spec": row.spec,
+         "ready": row.ready !== false,
+         "multikey": row.multikey === true
+      };
+   }
+
+   function catalogShardKeyIndexRow(doc) {
+      if (!doc || typeof doc !== 'object') return null;
+      if (String(doc.type || '') === 'view') return null;
+      const dbName = doc.db != null ? String(doc.db) : '';
+      const name = doc.name != null ? String(doc.name) : '';
+      let ns = doc.ns != null ? String(doc.ns) : '';
+      if (!ns && dbName && name) ns = `${dbName}.${name}`;
+      if (!ns) return null;
+      const md = (doc.md && typeof doc.md === 'object') ? doc.md : {};
+      const options = (md.options && typeof md.options === 'object') ? md.options : {};
+      const indexes = Array.isArray(md.indexes)
+         ? md.indexes.map(catalogIndexEntry).filter(Boolean)
+         : [];
+      return {
+         ns,
+         indexes,
+         "clusteredIndex": options.clusteredIndex
+      };
+   }
+
+   async function readShardKeyPatterns() {
+      /*
+       *  config.collections on mongos and the CSRS. config.cache.collections
+       *  on a shard mongod. Empty on an unsharded replica set. A miss keeps
+       *  the rebuild label and adds no warning.
+       */
+      const keys = new Map();
+      const pull = async (collName) => {
+         try {
+            const docs = await drainAggCursor(
+               db.getSiblingDB('config').getCollection(collName).find({}, { "_id": 1, "key": 1 })
+            );
+            for (const doc of docs) {
+               if (!doc || typeof doc._id !== 'string' || !doc._id) continue;
+               if (!doc.key || typeof doc.key !== 'object' || Array.isArray(doc.key)) continue;
+               if (!Object.keys(doc.key).length) continue;
+               if (!keys.has(doc._id)) keys.set(doc._id, doc.key);
+            }
+         } catch (_) { /* unauthorized or missing */ }
+      };
+      await pull('collections');
+      await pull('cache.collections');
+      return keys;
+   }
+
+   async function readShardKeyIndexSpecs(namespaces) {
+      /*
+       *  One $listCatalog for the namespaces that have a shard key. A stored
+       *  namespace is not read again, including an empty index list on a
+       *  clustered collection. 8.0 hides some system namespaces; those fall
+       *  through to getIndexes. getIndexes has no multikey flag, so those
+       *  entries are not multikey and a second prefix stays rebuild.
+       */
+      const byNs = new Map();
+      try {
+         const docs = await drainAggCursor(
+            db.getSiblingDB('admin').aggregate([
+               { "$listCatalog": {} },
+               {
+                  "$project": {
+                     "db": 1,
+                     "name": 1,
+                     "ns": 1,
+                     "type": 1,
+                     "md.indexes.spec": 1,
+                     "md.indexes.ready": 1,
+                     "md.indexes.multikey": 1,
+                     "md.options.clusteredIndex": 1
+                  }
+               }
+            ], catalogAggOptions("run by dbstats.js shard-key indexes"))
+         );
+         for (const doc of docs) {
+            const row = catalogShardKeyIndexRow(doc);
+            if (!row || !namespaces.has(row.ns) || byNs.has(row.ns)) continue;
+            byNs.set(row.ns, row);
+         }
+      } catch (_) { /* getIndexes covers a denied or mongos stage */ }
+
+      const missing = [];
+      for (const ns of namespaces) {
+         if (!byNs.has(ns)) missing.push(ns);
+      }
+      if (!missing.length) return byNs;
+
+      await mapPool(missing, statsConcurrency(), async (ns) => {
+         const dot = ns.indexOf('.');
+         if (dot < 1) return;
+         const dbName = ns.slice(0, dot);
+         const collName = ns.slice(dot + 1);
+         try {
+            await Promise.resolve();
+            let infos = db.getSiblingDB(dbName).getCollectionInfos({ "name": collName });
+            if (infos && typeof infos.then === 'function') infos = await infos;
+            const info = Array.isArray(infos)
+               ? infos.find(row => row && row.name === collName)
+               : null;
+            const clusteredIndex = info && info.options ? info.options.clusteredIndex : undefined;
+            await Promise.resolve();
+            let raw = db.getSiblingDB(dbName).getCollection(collName).getIndexes();
+            if (raw && typeof raw.then === 'function') raw = await raw;
+            const indexes = (Array.isArray(raw) ? raw : []).map(spec => ({
+               "spec": (spec && typeof spec === 'object') ? spec : {},
+               "ready": true,
+               "multikey": false
+            }));
+            byNs.set(ns, { ns, indexes, clusteredIndex });
+         } catch (_) { /* leave this namespace unmarked */ }
+      });
+      return byNs;
+   }
+
+   async function annotateShardKeyIndexes(dbPath) {
+      /*
+       *  FCV 6.0+ only. Pre-6.0 keeps rebuild. Exact namespace match.
+       *  A timeseries view versus system.buckets is a miss.
+       */
+      if (typeof fCV !== 'function' || !fCV(6)) return;
+      const shardKeys = await readShardKeyPatterns();
+      if (!shardKeys.size) return;
+
+      const wanted = new Set();
+      for (const database of dbPath.databases || []) {
+         for (const collection of database.collections || []) {
+            const name = catalogName(collection);
+            if (!name) continue;
+            const ns = `${database.name}.${name}`;
+            if (shardKeys.has(ns)) wanted.add(ns);
+         }
+      }
+      if (!wanted.size) return;
+
+      const specs = await readShardKeyIndexSpecs(wanted);
+      for (const database of dbPath.databases || []) {
+         for (const collection of database.collections || []) {
+            const ns = `${database.name}.${catalogName(collection)}`;
+            const spec = specs.get(ns);
+            const shardKey = shardKeys.get(ns);
+            if (!spec || !shardKey) continue;
+            const last = new Set(lastShardKeyIndexNames(spec.indexes, shardKey, spec.clusteredIndex));
+            if (!last.size) continue;
+            for (const index of collection.indexes || []) {
+               if (last.has(index.name)) index.shardKeyIndex = true;
+            }
+         }
+      }
    }
 
    function collectGatherWarnings(dbPath) {
@@ -1349,6 +1641,7 @@
    function indexCompactionExtra(index = {}) {
       return {
          "idIndex": index.name === '_id_',
+         "shardKeyIndex": index.shardKeyIndex === true,
          "incomplete": index.freeStorageComplete === false
       };
    }
@@ -1360,7 +1653,8 @@
    function collectionHasCompactable(collection = {}) {
       /*
        *  compactOnly keeps a collection when its own action is compact or
-       *  wait, or an index rebuild/_id_ compact promotes it to compact.
+       *  wait, or an index rebuild, _id_ compact, or last shard-key index
+       *  compact promotes it to compact.
        */
       return jsonAction(collectionAction(collection)) != null;
    }
@@ -1433,7 +1727,7 @@
       const name = index.name || '';
       const storageSize = jsonNumber(index.storageSize);
       const freeStorageSize = jsonFree(index.freeStorageSize);
-      return {
+      const row = {
          "name": name,
          "kind": 'index',
          "storageSize": storageSize,
@@ -1442,6 +1736,8 @@
          "freeStorageComplete": index.freeStorageComplete !== false,
          "compaction": jsonAction(indexAction(index))
       };
+      if (index.shardKeyIndex === true) row.shardKeyIndex = true;
+      return row;
    }
 
    function jsonCollection(dbName, collection = {}) {
@@ -1705,7 +2001,7 @@
       const payload = {
          "ok": 1,
          "name": 'dbstats.js',
-         "version": '1.2.20',
+         "version": '1.2.21',
          "generatedAt": new Date(),
          "hostname": dbStats.hostname || null,
          "proc": dbStats.proc || null,
@@ -2848,7 +3144,7 @@
       return [
          {
             "key": "compact",
-            "text": "Collection or _id_ index: 20% (50% for _id_) and the 1 MiB floor on 8.0+. compact() includes every ready index."
+            "text": "Collection or _id_ index: 20% (50% for _id_, or on 6.0+ the last shard-key index) and the 1 MiB floor on 8.0+. compact() includes every ready index."
          },
          {
             "key": "rebuild",
@@ -2934,7 +3230,7 @@
       printRule('light');
    }
 
-   function formatCompaction(kind, storageSize, freeStorageSize, { oplog = false, idIndex = false, incomplete = false } = {}) {
+   function formatCompaction(kind, storageSize, freeStorageSize, { oplog = false, idIndex = false, shardKeyIndex = false, incomplete = false } = {}) {
       if (!freeStorageKnown(freeStorageSize)) return 'N/A ';
       if (kind === 'collection') {
          if (oplog && compactionHelper('collection', storageSize, freeStorageSize)) return 'wait';
@@ -2942,7 +3238,9 @@
          return incomplete ? 'N/A ' : '———— ';
       }
       if (kind === 'index') {
-         if (idIndex && compactionHelper('index', storageSize, freeStorageSize)) return 'compact';
+         // _id_ cannot be dropped. On FCV 6.0+ neither can the last remaining
+         // ranged shard-key index. Both are collection compact() at the index threshold.
+         if ((idIndex || shardKeyIndex) && compactionHelper('index', storageSize, freeStorageSize)) return 'compact';
          if (compactionHelper('index', storageSize, freeStorageSize)) return 'rebuild';
          return incomplete ? 'N/A ' : '———— ';
       }
@@ -2969,7 +3267,8 @@
    function collectionAction(collection = {}) {
       /*
        *  compact() is the collection operation. It also rebuilds ready indexes,
-       *  so an index rebuild or _id_ compact promotes the collection to compact.
+       *  so an index rebuild, an _id_ compact, or the last shard-key index
+       *  compact promotes the collection to compact.
        *  wait on the oplog stays wait.
        */
       const own = formatCompaction('collection', collection.storageSize, collection.freeStorageSize, collectionCompactionExtra(collection));
