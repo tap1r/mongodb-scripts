@@ -1,79 +1,70 @@
 # ML-DSA-65 certificates
 
-Issue a pure ML-DSA-65 certificate with OpenSSL 3.5 or later, and check it before pointing `mongod` at the PEM. The RSA 2048 and P-384 recipes in [TLS/SSL commands](SSL%20commands.md) and [FIPS cert generation](FIPS%20cert%20generation.md) are the certificates a current `mongod` loads. This note is the successor procedure.
+Issue a pure ML-DSA-65 certificate with OpenSSL 3.5 or later, then check it before pointing `mongod` at the PEM. The RSA 2048 and P-384 recipes in [TLS/SSL commands](SSL%20commands.md) and [FIPS cert generation](FIPS%20cert%20generation.md) are what a current `mongod` loads. This note is the successor procedure.
 
-## Evaluation
+## Highlights
 
-[FIPS 204](https://csrc.nist.gov/pubs/fips/204/final) (13 August 2024) approves three ML-DSA parameter sets. [NIST IR 8547](https://csrc.nist.gov/pubs/ir/8547/final), final on 27 October 2026, Table 3 records them as:
+- **ML-DSA-65 is the size to generate.** [FIPS 204](https://csrc.nist.gov/pubs/fips/204/final) approves three sets. [NIST IR 8547](https://csrc.nist.gov/pubs/ir/8547/final) (27 October 2026), Table 3, records ML-DSA-65 as category 3, 192 bits. That is the same category as ML-KEM-768, which IR 8547 names as the default key-establishment set. IR 8547 publishes no separate ML-DSA default.
+- **OpenSSL can issue it and two OpenSSL processes can finish a handshake.** On OpenSSL 4.1.1 the pass lines are `Peer signature type: mldsa65` and `Verification: OK`. The public key is 1,952 bytes and the signature is 3,309 bytes ([FIPS 204](https://csrc.nist.gov/pubs/fips/204/final) Table 2, measured here). The private seed is 32 bytes, 128 bytes as PEM.
+- **Linux mongod 9.0.8 can load the PEM.** Image `mongodb/mongodb-enterprise-server:9.0.8-ubi9`, same git revision as the Mac binary (`115a0fe2dcd8edd5bacd4557bd2e741a8e080665`), OpenSSL 3.5.9. It logged the subject and reached `Waiting for connections` with `"ssl":"on"`.
+- **With `mldsa65` in that process's signature list, the handshake finishes.** `mongod` logged `Ingress TLS handshake complete`. mongosh 2.14.3 on this Mac returned `hello.ok` of 1.
 
-| Parameter set | Classical strength | Security category |
-| --- | --- | --- |
-| ML-DSA-44 | 128 bits | 2 |
-| ML-DSA-65 | 192 bits | 3 |
-| ML-DSA-87 | 256 bits | 5 |
+ML-DSA signs the certificate. It does not choose the TLS traffic key. On the OpenSSL 4.1.1 handshake the group was `X25519MLKEM768` and the record cipher was `TLS_AES_256_GCM_SHA384`. AES-128, AES-192, and AES-256 stay approved. The X.509 profile is [RFC 9881](https://www.rfc-editor.org/rfc/rfc9881.html): OID `2.16.840.1.101.3.4.3.18`, parameters absent, raw public key, pure ML-DSA, empty context. The TLS code point `mldsa65` (`0x0905`) is still [draft-ietf-tls-mldsa](https://datatracker.ietf.org/doc/draft-ietf-tls-mldsa/).
 
-IR 8547 recommends ML-KEM-768 as the default key-establishment parameter set, "a large security margin at a reasonable performance cost." ML-KEM-768 is category 3, 192 bits. ML-DSA-65 is the signature parameter set at that same strength, so this procedure generates ML-DSA-65. IR 8547 does not publish a separate default for ML-DSA. A note on Table 3 says the ML-DSA-44 category falls to category 1 when the approved random bit generator has less than 192 bits of security.
+| Parameter set | Classical strength | Security category | When it is the one to generate |
+| --- | --- | --- | --- |
+| ML-DSA-44 | 128 bits | 2, or 1 if the random bit generator is under 192 bits | Smaller certificates, when category 2 is enough |
+| ML-DSA-65 | 192 bits | 3 | This procedure. Pairs with the ML-KEM-768 default |
+| ML-DSA-87 | 256 bits | 5 | CNSA 2.0 national security systems. Same commands, algorithm name `ML-DSA-87` |
 
-FIPS 204 Table 2 sizes, measured on a certificate this OpenSSL wrote: the public key is 1,952 bytes and the signature is 3,309 bytes. The private seed is 32 bytes. `s_client` prints the public key as `ML-DSA-65, 15616 (bit)`. A leaf with the subject below is about 5.8 KB of DER and about 7.9 KB of PEM. A CA certificate is the same order of magnitude. The private key in seed form is a 128-byte PEM.
+IR 8547 deprecates RSA, ECDSA, and EdDSA after 2030 and disallows them after 2035, at every approved size. Federal high value assets and high impact systems owe post-quantum signatures by 31 December 2031 (OMB M-26-15). The issuer in this procedure is a private CA. Membership certificates need `clientAuth`, and a new public CA certificate has none. See [FIPS cert generation](FIPS%20cert%20generation.md).
 
-ML-DSA signs. It does not establish the TLS traffic key. IR 8547 treats TLS key establishment as the early priority, including hybrid ML-KEM, and leaves that guidance to the next revision of SP 800-52. The record cipher stays an AEAD suite. AES-128, AES-192, and AES-256 stay approved. On the OpenSSL 4.1.1 handshake below, the certificate signed with `mldsa65` while the group was `X25519MLKEM768` and the cipher was `TLS_AES_256_GCM_SHA384`.
+## Failures
 
-[RFC 9881](https://www.rfc-editor.org/rfc/rfc9881.html) (October 2025) is the X.509 profile. The OID is `2.16.840.1.101.3.4.3.18` (`id-ml-dsa-65`). The AlgorithmIdentifier parameters are absent. The subject public key is the raw 1,952 bytes. The signature is pure ML-DSA over the DER-encoded TBSCertificate, with an empty context string. HashML-DSA stays out of the certificate. A composite certificate, one classical signature beside an ML-DSA signature, is a separate profile. This procedure issues the pure certificate RFC 9881 specifies.
+Checked 3 December 2026.
 
-The TLS 1.3 `signature_algorithms` code point `mldsa65` (`0x0905`) is in [draft-ietf-tls-mldsa](https://datatracker.ietf.org/doc/draft-ietf-tls-mldsa/). That draft is not an RFC. OpenSSL 4.1.1 already completes a handshake with it.
+- **macOS mongod does not start.** mongod 9.0.8 Enterprise links Secure Transport. The PEM that OpenSSL verifies is refused before listen, seed-only and seed-plus-expanded alike. An RSA 2048 PEM on the same binary reached `Waiting for connections`.
 
-IR 8547 deprecates RSA, ECDSA, and EdDSA after 2030 and disallows them after 2035, at every approved size. For federal high value assets, high impact systems, and the other systems OMB Memorandum M-26-15 prioritises, post-quantum signatures are due by 31 December 2031. The general 2035 date does not move that earlier date. NSA CNSA 2.0 selects ML-DSA-87 for national security systems. This procedure follows the NIST category table. A hierarchy under CNSA 2.0 uses the same commands with `ML-DSA-87`.
+  ```text
+  InvalidSSLConfiguration: Unable to load PEM from server.pk8: Failing importing certificate(s): Unknown format in import.
+  ```
 
-The issuer here is a private CA. Membership and x.509 client certificates already come from a private CA, because a new public CA certificate has no `clientAuth`. See [FIPS cert generation](FIPS%20cert%20generation.md).
+  Code 140. On this Mac, `certificateKeyFile` stays on the RSA 2048 or P-384 bundle.
 
-## What has to be true before mongod loads one
+- **UBI 9 listens, then the handshake dies.** The same Enterprise build imports the PEM and logs `Waiting for connections`. The ClientHello is rejected with alert 40. `openssl s_server` on that image's OpenSSL 3.5.9 says `tls_choose_sigalg:no suitable signature algorithm`. RHEL's DEFAULT crypto policy is the cause. `/etc/crypto-policies/back-ends/opensslcnf.config` lists ECDSA, Ed25519, Ed448, and RSA. `mldsa65` is missing there. `openssl list -tls-signature-algorithms` still prints `mldsa65`. That line is the library. The policy file is what TLS uses. An RSA PEM on the same image completed TLS 1.3 with `rsa_pss_rsae_sha256`.
 
-The commands need OpenSSL 3.5 or later. ML-DSA was added in OpenSSL 3.5. On macOS that is the Homebrew `openssl` on `PATH`. `/usr/bin/openssl` is LibreSSL and has no ML-DSA. Confirm the algorithm before issuing anything:
+- **A client on the stock UBI policy fails the same way.** With `OPENSSL_CONF` pointed at `/etc/pki/tls/openssl.cnf`, `s_client` received alert 40. The client has to offer `mldsa65`. OpenSSL 4.1.1 on this Mac does.
+
+- **FIPS mode stays on the old procedure.** `net.tls.FIPSMode` follows the validated module. Homebrew OpenSSL does not put `mongod` into FIPS mode. Use ML-DSA there once the module's CMVP certificate lists it. Until then, generate RSA 2048 or P-384.
+
+- **Windows was not started.** mongod there uses SChannel. An encrypted PEM is already rejected on Windows. These lab keys are unencrypted.
+
+## What to do
+
+1. Confirm OpenSSL 3.5 or later and that `ML-DSA-65` is listed. On macOS that is the Homebrew `openssl` on `PATH`. `/usr/bin/openssl` is LibreSSL and has no ML-DSA.
+2. Issue the private CA and the member certificate below.
+3. Read the certificate. Both signature lines say `ML-DSA-65`, and both purposes verify.
+4. Finish an OpenSSL-to-OpenSSL handshake. That proves the certificate. It does not prove `mongod` loaded it.
+5. Point `mongod` at the bundle only after the platform can import it. On this Mac, stop at step 4. On UBI 9, add `mldsa65` to the process signature list, then expect `Ingress TLS handshake complete`.
 
 ```bash
 openssl version
 openssl list -signature-algorithms | grep ML-DSA-65
 ```
 
-A hit looks like `{ 2.16.840.1.101.3.4.3.18, id-ml-dsa-65, ML-DSA-65, MLDSA65 } @ default`. An empty grep means this OpenSSL cannot run the procedure.
+A hit looks like `{ 2.16.840.1.101.3.4.3.18, id-ml-dsa-65, ML-DSA-65, MLDSA65 } @ default`. An empty grep means stop. This OpenSSL cannot issue the certificate.
 
-`mongod` uses the platform TLS library: OpenSSL on Linux, SChannel on Windows, and Secure Transport on macOS. Generating the PEM with Homebrew OpenSSL does not make that library accept it.
+## Issue the certificate
 
-Checked on this Mac on 3 December 2026, `mongod` 9.0.8 Enterprise (`otool` shows `Security.framework`). An RSA 2048 PEM reached `Waiting for connections` with `"ssl":"on"`. The ML-DSA-65 PEM, seed-only and seed-plus-expanded, stopped at startup:
+**Pass:** `openssl verify` prints `server.crt: OK`, and the text dump says `ML-DSA-65`.
 
-```text
-InvalidSSLConfiguration: Unable to load PEM from server.pk8: Failing importing certificate(s): Unknown format in import.
-```
+**Fail:** the member certificate says `CA:TRUE`. `openssl req -x509` does that unless `basicConstraints` says otherwise. The CA below sets it on purpose. The member certificate leaves it unset. A self-signed lab certificate has to say `CA:FALSE`.
 
-The code is 140. The refusal is the certificate. OpenSSL verifies that same file. Windows was not started. A Linux `mongod` imports the certificate when the OpenSSL it is linked against lists `ML-DSA-65`, which starts with OpenSSL 3.5. Importing the PEM is the first check. The handshake also needs `mldsa65` in that process's TLS signature-algorithm list.
+**Fail:** the member certificate has no subject alternative name. `-copy_extensions copy` keeps the name and the extended key usage from the request. Without it, OpenSSL drops them.
 
-`net.tls.FIPSMode` follows the validated module on that host. Homebrew OpenSSL does not put `mongod` into FIPS mode. A module can use ML-DSA under FIPS mode once its CMVP certificate lists the algorithm. Until then, a FIPS-mode `mongod` keeps the RSA 2048 or P-384 procedure.
+The names match the other certificate notes. One certificate used as server and membership carries `serverAuth` and `clientAuth`. The example is valid for 397 days. The key is the 32-byte seed (`-provparam ml-dsa.output_formats=seed-only`). OpenSSL 3.5.9 on the UBI image accepts that flag. `openssl pkey -text` still expands the seed for display. Pure ML-DSA has no external digest, so these commands omit `-sha256`. Passing `-sha256` on OpenSSL 4.1.1 still leaves the signature algorithm `ML-DSA-65`.
 
-### Linux, UBI 9
-
-Checked on 3 December 2026 with the local image `mongodb/mongodb-enterprise-server:9.0.8-ubi9`. It is the same server build as the Mac binary, git `115a0fe2dcd8edd5bacd4557bd2e741a8e080665`, linked to OpenSSL 3.5.9 (`openssl-3.5.9-1.el9_9`). The image's `openssl list -signature-algorithms` includes `ML-DSA-65`, and `-provparam ml-dsa.output_formats=seed-only` writes the 128-byte seed PEM.
-
-`mongod` loaded the seed-only bundle, logged the subject and issuer, and reached `Waiting for connections` with `"ssl":"on"`. An RSA 2048 PEM on the same image completed TLS 1.3 with `Peer signature type: rsa_pss_rsae_sha256` and `TLS_AES_256_GCM_SHA384`.
-
-The ML-DSA listener then rejected the ClientHello with alert 40. `openssl s_server`, using the same certificate and the image's OpenSSL, reported `tls_choose_sigalg:no suitable signature algorithm` and `tls1_set_server_sigalgs:no shared signature algorithms`. RHEL's DEFAULT crypto policy is what that process loads. `/etc/crypto-policies/back-ends/opensslcnf.config` sets `SignatureAlgorithms` to ECDSA, Ed25519, Ed448, and RSA. `mldsa65` is absent there. `openssl list -tls-signature-algorithms` still prints `mldsa65`. That list is the library. The policy file is what TLS uses.
-
-A lab `OPENSSL_CONF` that sets `SignatureAlgorithms = mldsa65:ECDSA+SHA256:rsa_pss_rsae_sha256` and `Groups = X25519:secp256r1` makes the same `mongod` finish the handshake. This file replaces the process OpenSSL config, including the distro policy, so it stays a proof rather than a host setting. With that process config:
-
-- Host OpenSSL 4.1.1 `s_client` reported `Peer signature type: mldsa65`, `Verification: OK`, and `TLS_AES_256_GCM_SHA384`.
-- `mongod` logged `Ingress TLS handshake complete`.
-- mongosh 2.14.3 on this Mac, with `tlsCAFile` pointed at the lab CA, got `hello.ok` of 1.
-
-An `s_client` in the same container with `OPENSSL_CONF` pointed back at `/etc/pki/tls/openssl.cnf` received alert 40. The client has to offer `mldsa65` as well. OpenSSL 4.1.1 on this Mac does. The UBI OpenSSL offers it once its policy list includes `mldsa65`.
-
-## Issuing a private CA and a member certificate
-
-OpenSSL 4's default private-key export stores the seed and the expanded key together, about 5.6 KB of PEM. RFC 9881's interoperable form is the 32-byte seed. `-provparam ml-dsa.output_formats=seed-only` writes that seed as PKCS#8. `openssl pkey -text` still expands it for display.
-
-Pure ML-DSA has no external digest, so these commands omit `-sha256`. On OpenSSL 4.1.1, passing `-sha256` anyway leaves the signature algorithm `ML-DSA-65`.
-
-`openssl req -x509` marks a self-signed certificate `CA:TRUE` unless `basicConstraints` says otherwise. The CA certificate below sets that on purpose. The member certificate is an end entity: `keyUsage` is `digitalSignature`, and `basicConstraints` is left unset. `-copy_extensions copy` keeps the subject alternative name and the extended key usage that were placed on the request. Without it, OpenSSL drops them.
-
-The names match the other certificate notes. The subject alternative name has to list the names clients use. One certificate used for the server and for membership carries `serverAuth` and `clientAuth`. The example is valid for 397 days. The keys are unencrypted so a lab PEM can be read the way the `mlaunch` line in [TLS/SSL commands](SSL%20commands.md) reads `server.pk8`. Add `-aes256` to `genpkey` when the key must not sit in the clear, and set `certificateKeyFilePassword`. A Windows `mongod` rejects an encrypted PEM.
+Add `-aes256` to `genpkey` when the key must not sit in the clear, and set `certificateKeyFilePassword`. The keys below are unencrypted so a lab bundle can be read the way the `mlaunch` line in [TLS/SSL commands](SSL%20commands.md) reads `server.pk8`.
 
 ```bash
 openssl genpkey -algorithm ML-DSA-65 \
@@ -113,7 +104,7 @@ cat server.key server.crt > server.pk8
 
 `.pk8` is a PEM bundle. The private key comes first, then the server certificate, then any intermediates. `ca.crt` is `net.tls.CAFile`. A client certificate is the same request with `extendedKeyUsage=clientAuth` and a subject that x.509 authentication will use as the user name.
 
-A single-host lab certificate can be self-signed. `basicConstraints` has to say `CA:FALSE`, or this command produces a CA. `net.tls.CAFile` still has to name a trust anchor. For this file, that anchor is the certificate itself.
+A single-host lab can be self-signed. `net.tls.CAFile` still has to name a trust anchor. For this file, that anchor is the certificate itself.
 
 ```bash
 openssl genpkey -algorithm ML-DSA-65 \
@@ -133,7 +124,7 @@ openssl req -new -x509 \
 cat server.key server.crt > server.pk8
 ```
 
-## Reading the certificate
+## Read it back
 
 ```bash
 openssl verify -CAfile ca.crt server.crt
@@ -143,11 +134,13 @@ openssl x509 -in server.crt -noout -text
 openssl pkey -in server.key -noout -text | head
 ```
 
-`verify` prints `server.crt: OK` for the chain and for both purposes. In the text dump, both signature lines and the public-key algorithm say `ML-DSA-65`. The extended key usage lists TLS Web Server Authentication and TLS Web Client Authentication. Key usage is Digital Signature. The subject alternative name lists the names from the request. `pkey -text` shows a `seed:` of 32 bytes. A `CA:TRUE` line on the member certificate means the request was self-signed without the `CA:FALSE` constraint.
+**Pass:** `server.crt: OK` for the chain and for both purposes. Both signature lines and the public-key algorithm say `ML-DSA-65`. Extended key usage lists TLS Web Server Authentication and TLS Web Client Authentication. Key usage is Digital Signature. The subject alternative name lists the names from the request. `pkey -text` shows a `seed:` of 32 bytes.
 
-## Checking the handshake with OpenSSL
+**Fail:** `CA:TRUE` on the member certificate. The request was self-signed without `CA:FALSE`.
 
-This check is OpenSSL talking to OpenSSL. It does not show that `mongod` loaded the PEM. Run the server in one shell:
+## Prove it with OpenSSL
+
+This is OpenSSL talking to OpenSSL. A pass here still leaves the `mongod` checks below to do. Run the server in one shell:
 
 ```bash
 openssl s_server \
@@ -168,7 +161,7 @@ openssl s_client \
   < /dev/null
 ```
 
-A completed handshake on OpenSSL 4.1.1 includes:
+**Pass**, on OpenSSL 4.1.1:
 
 ```text
 Peer signature type: mldsa65
@@ -178,11 +171,13 @@ Cipher: TLS_AES_256_GCM_SHA384
 Negotiated TLS1.3 group: X25519MLKEM768
 ```
 
-`Peer signature type: mldsa65` and `Verification: OK` are the certificate result. The group is the key establishment, and the cipher is the record AEAD. On this OpenSSL the default group is the hybrid `X25519MLKEM768`.
+`Peer signature type: mldsa65` and `Verification: OK` are the certificate. The group is the key establishment. The cipher is the record. On this OpenSSL the default group is the hybrid `X25519MLKEM768`.
 
-## Pointing mongod at the bundle
+**Fail:** alert 40, or `no suitable signature algorithm`. On UBI 9 that is the DEFAULT crypto policy, described under Failures. The certificate can still be fine.
 
-The configuration has the same shape as the FIPS procedure. `CAFile` is required. A TLS listener with no trust anchor fails startup with `InvalidOptions` ([SERVER-72839](https://jira.mongodb.org/browse/SERVER-72839)).
+## Point mongod at the bundle
+
+`CAFile` is required. A TLS listener with no trust anchor fails startup with `InvalidOptions` ([SERVER-72839](https://jira.mongodb.org/browse/SERVER-72839)).
 
 ```yaml
 net:
@@ -192,4 +187,8 @@ net:
         CAFile: /path/to/ca.crt
 ```
 
-A binary that imported the certificate logs `Waiting for connections` with `ssl: on`. mongod 9.0.8 Enterprise on this Mac logs code 140, `InvalidSSLConfiguration`, and does not listen. The UBI 9 build imports the same PEM and listens. The handshake completes once the process OpenSSL config includes `mldsa65`, as in the Linux section above. On this Mac, `certificateKeyFile` stays on the RSA 2048 or P-384 bundle.
+**Pass:** `Waiting for connections` with `ssl: on`, then `Ingress TLS handshake complete`. `s_client` shows `Peer signature type: mldsa65`.
+
+**Fail, this Mac:** code 140, `Unknown format in import`, and no listener. Keep the RSA or P-384 bundle.
+
+**Fail, UBI 9 default policy:** the listener is up, and the client gets alert 40. The lab fix is a process `OPENSSL_CONF` that sets `SignatureAlgorithms = mldsa65:ECDSA+SHA256:rsa_pss_rsae_sha256` and `Groups = X25519:secp256r1`. That file replaces the process OpenSSL config, including the distro policy, so it is a proof and not a setting to leave on a host. With it, this image logged `Ingress TLS handshake complete`, and mongosh 2.14.3 returned `hello.ok` of 1.
