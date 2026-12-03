@@ -238,23 +238,34 @@ openssl x509 -inform der -in DigiCertSHA2SecureServerCA.crt -out DigiCertSHA2Sec
 
 ## **Cipher handshaking tests against TLS server**
 
+A printed suite is a handshake that completed. [SP 800-52 Rev. 2](https://csrc.nist.gov/pubs/sp/800/52/r2/final) (August 2019) is the TLS guideline still in force, and it disallows TLS 1.0 and TLS 1.1 on government-only servers. On 19 November 2026 NIST [decided to revise it](https://csrc.nist.gov/News/2026/nist-will-revise-tls-guidelines). The draft is not published, and that announcement sets no deadline. The revision will not generally allow TLS 1.0 or TLS 1.1, will say that servers may support TLS 1.2, and will deprecate or disallow TLS 1.2 suites that use SHA-1, DSA, static key exchange, or RSA key exchange. Symmetric encryption has to be AEAD, at a 128-bit minimum. ECDHE with AES-GCM stays inside that floor, and so do the TLS 1.3 AEAD suites. AES-128 stays approved ([NIST IR 8547](https://csrc.nist.gov/pubs/ir/8547/final), 27 October 2026).
+
 * **_nmap_ script**
 
   ```bash
   nmap --script +ssl-enum-ciphers -Pn host.mongodb.net -p 27017
   ```
 
+  Read a completed suite the same way as a line from the script below.
+
 * **_s_client_ bash script**
 
-  OpenSSL 4 has no `-ssl2` or `-ssl3`. `-cipher` selects the TLS 1.2 list. TLS 1.3 uses `-ciphersuites`.
+  OpenSSL 4 has no `-ssl2`, `-ssl3`, 3DES, or RC4. `-cipher` selects the TLS 1.2 list. TLS 1.3 uses `-ciphersuites`. TLS 1.0 and TLS 1.1 have an empty list at the default security level, so those versions offer `ALL:@SECLEVEL=0`. On this OpenSSL that offer is 22 SHA-1 suites. Silence on 3DES or RC4 means the library dropped the suite (`no cipher match`) before the server was asked. The 3DES case is in [Sweet32](Sweet32.md). [srvatlas.sh](src/srvatlas.sh) `--ciphers` walks every suite and hybrid group this OpenSSL can offer.
+
+  In a printed TLS 1.2 name, `-SHA` is SHA-1, `DSS` is DSA, `ADH` and `AECDH` are anonymous, and a name with no `ECDHE` or `DHE` is RSA key transport. A name with no `GCM`, `CCM`, or `CHACHA20` is CBC.
 
   ```bash
   #!/bin/bash
-  for v in tls1 tls1_1 tls1_2; do
-    for c in $(openssl ciphers 'ALL:eNULL' | tr ':' ' '); do
+  # TLS 1.0 and 1.1: lower the security level or OpenSSL 4 offers nothing.
+  for v in tls1 tls1_1; do
+    for c in $(openssl ciphers -s "-$v" 'ALL:@SECLEVEL=0' | tr ':' ' '); do
       openssl s_client -connect host.mongodb.net:27017 \
-        -cipher "$c" -$v < /dev/null > /dev/null 2>&1 && echo -e "$v:\t$c"
+        -cipher "$c:@SECLEVEL=0" "-$v" < /dev/null > /dev/null 2>&1 && echo -e "$v:\t$c"
     done
+  done
+  for c in $(openssl ciphers -s -tls1_2 | tr ':' ' '); do
+    openssl s_client -connect host.mongodb.net:27017 \
+      -cipher "$c" -tls1_2 < /dev/null > /dev/null 2>&1 && echo -e "tls1_2:\t$c"
   done
   for c in $(openssl ciphers -s -tls1_3 | tr ':' ' '); do
     openssl s_client -connect host.mongodb.net:27017 \
@@ -285,26 +296,27 @@ openssl x509 -inform der -in DigiCertSHA2SecureServerCA.crt -out DigiCertSHA2Sec
 
 ## **_SChannel_ (Windows) tests**
 
-* **Enabling TLS cipher suites via registry**
+* **Protocol versions**
 
-  ```re
+  These keys turn a protocol version on or off. Cipher suites are the other Schannel list. `Disable-TlsCipherSuite` removes one suite: the TLS 1.2 suites that are CBC, or that use SHA-1, DSA, static key exchange, or RSA key transport. Keep the ECDHE AES-GCM suites and the TLS 1.3 AEAD suites.
+
+  TLS 1.0 and TLS 1.1 are off. TLS 1.2 stays on. Current Windows already turns TLS 1.3 on, and these keys leave that version alone. Restart Windows after importing the file.
+
+  ```reg
   Windows Registry Editor Version 5.00
-  
-  [HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\SecurityProviders\Schannel\Protocols\TLS 1.0]
-  [HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\SecurityProviders\Schannel\Protocols\TLS 1.0\Client]
+
+  [HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\SecurityProviders\SCHANNEL\Protocols\TLS 1.0\Client]
   "DisabledByDefault"=dword:00000001
   "Enabled"=dword:00000000
-  [HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\SecurityProviders\Schannel\Protocols\TLS 1.0\Server]
+  [HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\SecurityProviders\SCHANNEL\Protocols\TLS 1.0\Server]
   "DisabledByDefault"=dword:00000001
   "Enabled"=dword:00000000
-  [HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\SecurityProviders\Schannel\Protocols\TLS 1.1]
-  [HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\SecurityProviders\Schannel\Protocols\TLS 1.1\Client]
-  "DisabledByDefault"=dword:00000000
-  "Enabled"=dword:00000001
-  [HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\SecurityProviders\Schannel\Protocols\TLS 1.1\Server]
-  "DisabledByDefault"=dword:00000000
-  "Enabled"=dword:00000001
-  [HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\SecurityProviders\SCHANNEL\Protocols\TLS 1.2]
+  [HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\SecurityProviders\SCHANNEL\Protocols\TLS 1.1\Client]
+  "DisabledByDefault"=dword:00000001
+  "Enabled"=dword:00000000
+  [HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\SecurityProviders\SCHANNEL\Protocols\TLS 1.1\Server]
+  "DisabledByDefault"=dword:00000001
+  "Enabled"=dword:00000000
   [HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\SecurityProviders\SCHANNEL\Protocols\TLS 1.2\Client]
   "DisabledByDefault"=dword:00000000
   "Enabled"=dword:00000001
@@ -313,58 +325,33 @@ openssl x509 -inform der -in DigiCertSHA2SecureServerCA.crt -out DigiCertSHA2Sec
   "Enabled"=dword:00000001
   ```
 
-* **Test cipher suites**
+* **Client protocol check**
 
-  PowerShell 5.1
+  PowerShell 5.1. The first assignment is SSL 3 and TLS 1.0, and the request fails. The second assignment is TLS 1.2, and the request completes. `Tls13` is the TLS 1.3 value on PowerShell 7 when that .NET enum exists.
 
   ```powershell
-  PS> [Net.ServicePointManager]::SecurityProtocol Ssl3, Tls
+  PS> [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Ssl3 -bor [Net.SecurityProtocolType]::Tls
   PS> Invoke-WebRequest -UseBasicParsing -Method Head https://microsoft.github.io | fl Status*
   Invoke-WebRequest : The request was aborted: Could not create SSL/TLS secure channel.
-  
-  PS> [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls `
-                                                    -bor [Net.SecurityProtocolType]::Tls11 `
-                                                    -bor [Net.SecurityProtocolType]::Tls12
-  PS> [Net.ServicePointManager]::SecurityProtocol Tls, Tls11, Tls12
-  
+
+  PS> [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
   PS> Invoke-WebRequest -UseBasicParsing -Method Head https://microsoft.github.io | fl Status*
-  
+
   StatusCode        : 200
   StatusDescription : OK
   ```
 
-  PowerShell 6.0 (beta)
+  PowerShell 7 takes the same switch. Add `Tls13` on a runtime that has the enum.
 
   ```powershell
-  PS C:\Program Files\PowerShell\6-preview> Invoke-WebRequest https://microsoft.github.io -SslProtocol Tls12 | ft Status*
-
-  StatusCode StatusDescription
-  ---------- -----------------
-         200 OK
-
-  PS C:\Program Files\PowerShell\6-preview> Invoke-WebRequest https://microsoft.github.io | ft Status*
+  PS> Invoke-WebRequest https://microsoft.github.io -SslProtocol Tls12 | ft Status*
 
   StatusCode StatusDescription
   ---------- -----------------
          200 OK
   ```
 
-  ```powershell
-  add-type @"
-  using System.Net;
-  using System.Security.Cryptography.X509Certificates;
-  public class TrustAllCertsPolicy: ICertificatePolicy {
-      public bool CheckValidationResult(
-          ServicePoint srvPoint, X509Certificate certificate,
-          WebRequest request, int certificateProblem) {
-          return true;
-      }
-  }
-  "@
-  $AllProtocols = [System.Net.SecurityProtocolType] 'Ssl3,Tls,Tls11,Tls12'
-  [System.Net.ServicePointManager]::SecurityProtocol = $AllProtocols
-  [System.Net.ServicePointManager]::CertificatePolicy = New - Object TrustAllCertsPolicy
-  ```
+  A `$true` value from `Test-ServerSSLSupport` for SSLv2, SSLv3, TLS 1.0, or TLS 1.1 means the server finished a handshake on a version the SP 800-52 revision will not generally allow. The function stops at TLS 1.2. `KeyExhange` and `HashAlgorithm` are whatever the last completed handshake left on the stream.
 
   ```powershell
   function Test-ServerSSLSupport {
