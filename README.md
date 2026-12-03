@@ -24,6 +24,7 @@ Live scripts are in [`src/`](src/). They run under **mongosh** 1.10 / 2.10+ (`mo
 
 * [TLS/SSL commands](SSL%20commands.md) — OpenSSL commands for MongoDB certificates, Atlas CAs, ciphers, and x509 cluster auth.
 * [FIPS enablement](FIPS%20cert%20generation.md) — regenerate a certificate so the key and signature meet FIPS.
+* [ML-DSA-65](ML-DSA.md) — issue an ML-DSA-65 private CA and member certificate, and check whether `mongod` can load it.
 * [Kerberos commands](Kerberos%20CMDs.md) — keytab export, delegation tests, and S4U.
 * [Kerberos MIT/AD interoperability](Kerberos%20AES.md) — enable AES and build an Active Directory service keytab.
 * [LDAP anon bindings](LDAP%20anon%20bindings.md) — an anonymous bind leaves `queryUser` and `queryPassword` unset.

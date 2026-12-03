@@ -53,6 +53,8 @@
 
 These commands are OpenSSL 3 and OpenSSL 4. On macOS run the Homebrew `openssl` on `PATH`. It is OpenSSL 4. `/usr/bin/openssl` is LibreSSL and rejects `-noenc`. These keys are unencrypted (`-noenc`) so the mlaunch line above can read `server.pk8`. The encrypted form (`-aes256`), the CA rules, and `certificateKeyFilePassword` are in [FIPS cert generation](FIPS%20cert%20generation.md). `-sha256` is explicit. The private key comes first in the bundle, then the certificate.
 
+An ML-DSA-65 private CA and member certificate, for OpenSSL 3.5 and later, is in [ML-DSA](ML-DSA.md). The RSA and P-384 bundles below are the ones `certificateKeyFile` uses with the platform TLS library on current `mongod` builds.
+
 * **Self-signed RSA certificate (PKCS#8, SAN, EKU)**
 
   ```bash

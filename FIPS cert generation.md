@@ -11,7 +11,7 @@ FIPS 140-2 and 140-3 are the Federal Information Processing Standards for crypto
 
 - Sign a new certificate with SHA-256 or stronger. SHA-1 is not an approved signature hash for a new certificate. The OpenSSL 3 FIPS provider still implements SHA-1 for some legacy checks. A successful `openssl sha1` does not mean the module is in FIPS mode, and it is not the digest to put on a new certificate.
 - Prefer RSA 2048 or an approved ECDSA curve (P-256 or P-384). P-521 is also approved. The command below stays with RSA 2048. A PKCS#8 key is the form `mongod` expects in the PEM, and PKCS#12 is the form for Windows. Encrypt the PKCS#8 key with AES-256 when the PEM must not sit in the clear.
-- NIST IR 8547, final on 27 October 2026, deprecates RSA and ECDSA at every approved size after 2030 and disallows them after 2035. That is the replacement plan. RSA 2048 and P-256 or P-384 are still the algorithms to generate now.
+- NIST IR 8547, final on 27 October 2026, deprecates RSA and ECDSA at every approved size after 2030 and disallows them after 2035. RSA 2048 and P-256 or P-384 are the keys this procedure puts in `certificateKeyFile` for a FIPS-mode `mongod`. ML-DSA-65 is the category 3 signature in FIPS 204. Issuing that certificate, and the check before `mongod` can load it, is in [ML-DSA](ML-DSA.md).
 
 OpenSSL 3 does not use the OpenSSL 1.0 switch `OPENSSL_FIPS=1`. FIPS is a provider, installed with `openssl fipsinstall` and selected by `openssl.cnf`. Confirm it before generating a certificate:
 
