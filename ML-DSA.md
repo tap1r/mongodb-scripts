@@ -2,7 +2,7 @@
 
 Issue a pure ML-DSA-65 certificate and get a TLS handshake to use it. The parameter set is [FIPS 204](https://csrc.nist.gov/pubs/fips/204/final). The transition is [NIST IR 8547](https://csrc.nist.gov/pubs/ir/8547/final). The certificate profile is [RFC 9881](https://www.rfc-editor.org/rfc/rfc9881.html). The TLS name `mldsa65` is still [draft-ietf-tls-mldsa](https://datatracker.ietf.org/doc/draft-ietf-tls-mldsa/).
 
-This guide generates ML-DSA-65. The same commands with `ML-DSA-87` cover a CNSA 2.0 hierarchy. A current `mongod` still loads the RSA 2048 and P-384 bundles in [TLS/SSL commands](SSL%20commands.md) and [FIPS cert generation](FIPS%20cert%20generation.md). Switch `certificateKeyFile` to this PEM once the platform in the table can import it.
+This guide generates ML-DSA-65 and follows the NIST category table. NSA CNSA 2.0 selects ML-DSA-87 for national security systems. A hierarchy under CNSA 2.0 uses the same commands with `ML-DSA-87`. A current `mongod` still loads the RSA 2048 and P-384 bundles in [TLS/SSL commands](SSL%20commands.md) and [FIPS cert generation](FIPS%20cert%20generation.md). Switch `certificateKeyFile` to this PEM once the platform in the table can import it.
 
 Membership certificates come from a private CA. See [FIPS cert generation](FIPS%20cert%20generation.md).
 
