@@ -278,6 +278,245 @@ static void roundtrip(const struct Cipher *cipher, const EVP_CIPHER *evp,
     EVP_CIPHER_CTX_free(dec);
 }
 
+/* Handshake operations. The signed input is 128 bytes, about the size of a
+ * TLS 1.3 CertificateVerify. ML-DSA here is the pure algorithm. */
+#define ONESHOT_MSG 128
+
+struct SigJob {
+    const char *name;
+    EVP_PKEY *pkey;
+    EVP_MD_CTX *md;
+    unsigned char msg[ONESHOT_MSG];
+    unsigned char sig[8192];
+    size_t siglen;
+};
+
+struct KemJob {
+    const char *name;
+    EVP_PKEY *pkey;
+    unsigned char ct[2048];
+    unsigned char ss[64];
+    size_t ctlen;
+    size_t sslen;
+};
+
+static struct Sample time_calls(int (*fn)(void *), void *arg, const char *what) {
+    struct Sample sample;
+    int iters = 1;
+    double elapsed = 0;
+
+    if (!fn(arg)) {
+        die(what);
+    }
+    for (;;) {
+        int i;
+        double t0 = cpu_now();
+        for (i = 0; i < iters; i++) {
+            if (!fn(arg)) {
+                die(what);
+            }
+        }
+        elapsed = cpu_now() - t0;
+        if ((elapsed >= 0.20 && iters >= 8) || iters >= 262144) {
+            break;
+        }
+        iters *= 2;
+    }
+    sample.iterations = iters;
+    sample.cpu_seconds = elapsed;
+    return sample;
+}
+
+static EVP_PKEY *generate_pkey(const char *name) {
+    EVP_PKEY_CTX *ctx = EVP_PKEY_CTX_new_from_name(NULL, name, NULL);
+    EVP_PKEY *pkey = NULL;
+    if (!ctx || EVP_PKEY_keygen_init(ctx) != 1 || EVP_PKEY_generate(ctx, &pkey) != 1) {
+        die(name);
+    }
+    EVP_PKEY_CTX_free(ctx);
+    return pkey;
+}
+
+static int keygen_once(void *arg) {
+    const char *name = arg;
+    EVP_PKEY_CTX *ctx = EVP_PKEY_CTX_new_from_name(NULL, name, NULL);
+    EVP_PKEY *pkey = NULL;
+    int ok;
+
+    if (!ctx) {
+        return 0;
+    }
+    ok = EVP_PKEY_keygen_init(ctx) == 1 && EVP_PKEY_generate(ctx, &pkey) == 1;
+    if (ok && pkey) {
+        sink_byte ^= 1;
+    }
+    EVP_PKEY_free(pkey);
+    EVP_PKEY_CTX_free(ctx);
+    return ok;
+}
+
+static int sign_once(void *arg) {
+    struct SigJob *job = arg;
+    size_t siglen = sizeof job->sig;
+
+    if (EVP_MD_CTX_reset(job->md) != 1) {
+        return 0;
+    }
+    if (EVP_DigestSignInit_ex(job->md, NULL, NULL, NULL, NULL, job->pkey, NULL) != 1) {
+        return 0;
+    }
+    if (EVP_DigestSign(job->md, job->sig, &siglen, job->msg, ONESHOT_MSG) != 1) {
+        return 0;
+    }
+    job->siglen = siglen;
+    sink_byte ^= job->sig[0];
+    return 1;
+}
+
+static int verify_once(void *arg) {
+    struct SigJob *job = arg;
+
+    if (EVP_MD_CTX_reset(job->md) != 1) {
+        return 0;
+    }
+    if (EVP_DigestVerifyInit_ex(job->md, NULL, NULL, NULL, NULL, job->pkey, NULL) != 1) {
+        return 0;
+    }
+    if (EVP_DigestVerify(job->md, job->sig, job->siglen, job->msg, ONESHOT_MSG) != 1) {
+        return 0;
+    }
+    sink_byte ^= job->sig[0];
+    return 1;
+}
+
+static int encaps_once(void *arg) {
+    struct KemJob *job = arg;
+    EVP_PKEY_CTX *ctx = EVP_PKEY_CTX_new_from_pkey(NULL, job->pkey, NULL);
+    size_t ctlen = sizeof job->ct;
+    size_t sslen = sizeof job->ss;
+    int ok;
+
+    if (!ctx || EVP_PKEY_encapsulate_init(ctx, NULL) != 1) {
+        EVP_PKEY_CTX_free(ctx);
+        return 0;
+    }
+    ok = EVP_PKEY_encapsulate(ctx, job->ct, &ctlen, job->ss, &sslen) == 1;
+    if (ok) {
+        job->ctlen = ctlen;
+        job->sslen = sslen;
+        sink_byte ^= job->ss[0];
+    }
+    EVP_PKEY_CTX_free(ctx);
+    return ok;
+}
+
+static int decaps_once(void *arg) {
+    struct KemJob *job = arg;
+    EVP_PKEY_CTX *ctx = EVP_PKEY_CTX_new_from_pkey(NULL, job->pkey, NULL);
+    unsigned char ss[64];
+    size_t sslen = sizeof ss;
+    int ok;
+
+    if (!ctx || EVP_PKEY_decapsulate_init(ctx, NULL) != 1) {
+        EVP_PKEY_CTX_free(ctx);
+        return 0;
+    }
+    ok = EVP_PKEY_decapsulate(ctx, ss, &sslen, job->ct, job->ctlen) == 1;
+    if (ok) {
+        sink_byte ^= ss[0];
+    }
+    EVP_PKEY_CTX_free(ctx);
+    return ok;
+}
+
+static void prepare_sig(struct SigJob *job, const char *name, const unsigned char *msg) {
+    memset(job, 0, sizeof *job);
+    job->name = name;
+    job->pkey = generate_pkey(name);
+    job->md = EVP_MD_CTX_new();
+    if (!job->md) {
+        die("md ctx");
+    }
+    memcpy(job->msg, msg, ONESHOT_MSG);
+    if (!sign_once(job) || !verify_once(job)) {
+        die(name);
+    }
+}
+
+static void prepare_kem(struct KemJob *job, const char *name) {
+    unsigned char ss[64];
+    EVP_PKEY_CTX *ctx;
+    size_t sslen = sizeof ss;
+
+    memset(job, 0, sizeof *job);
+    job->name = name;
+    job->pkey = generate_pkey(name);
+    if (!encaps_once(job)) {
+        die(name);
+    }
+    ctx = EVP_PKEY_CTX_new_from_pkey(NULL, job->pkey, NULL);
+    if (!ctx || EVP_PKEY_decapsulate_init(ctx, NULL) != 1 ||
+        EVP_PKEY_decapsulate(ctx, ss, &sslen, job->ct, job->ctlen) != 1 ||
+        sslen != job->sslen || memcmp(ss, job->ss, sslen) != 0) {
+        die(name);
+    }
+    EVP_PKEY_CTX_free(ctx);
+}
+
+static void emit_row(int *first, const char *mode, const char *cipher, const char *op,
+                     size_t bytes, struct Sample sample) {
+    double per_call = sample.cpu_seconds / (double)sample.iterations;
+    if (!*first) {
+        fputs(",\n", stdout);
+    }
+    *first = 0;
+    fprintf(stdout,
+            "    {\"mode\": \"%s\", \"cipher\": \"%s\", \"op\": \"%s\", \"bytes\": %zu, "
+            "\"iterations\": %d, \"cpuSeconds\": %.9f, \"seconds\": %.9e}",
+            mode, cipher, op, bytes, sample.iterations, sample.cpu_seconds, per_call);
+    fflush(stdout);
+}
+
+static void emit_oneshot(int *first, const unsigned char *msg) {
+    static const char *sigs[] = {"ML-DSA-65", "ML-DSA-87"};
+    static const char *kems[] = {"ML-KEM-768"};
+    size_t i;
+
+    for (i = 0; i < sizeof sigs / sizeof sigs[0]; i++) {
+        struct SigJob job;
+        struct Sample sample;
+        fprintf(stderr, "%s\n", sigs[i]);
+        prepare_sig(&job, sigs[i], msg);
+        fprintf(stderr, "  keygen\n");
+        sample = time_calls(keygen_once, (void *)sigs[i], sigs[i]);
+        emit_row(first, "oneshot", sigs[i], "keygen", 0, sample);
+        fprintf(stderr, "  sign\n");
+        sample = time_calls(sign_once, &job, sigs[i]);
+        emit_row(first, "oneshot", sigs[i], "sign", ONESHOT_MSG, sample);
+        fprintf(stderr, "  verify\n");
+        sample = time_calls(verify_once, &job, sigs[i]);
+        emit_row(first, "oneshot", sigs[i], "verify", ONESHOT_MSG, sample);
+        EVP_MD_CTX_free(job.md);
+        EVP_PKEY_free(job.pkey);
+    }
+    for (i = 0; i < sizeof kems / sizeof kems[0]; i++) {
+        struct KemJob job;
+        struct Sample sample;
+        fprintf(stderr, "%s\n", kems[i]);
+        prepare_kem(&job, kems[i]);
+        fprintf(stderr, "  keygen\n");
+        sample = time_calls(keygen_once, (void *)kems[i], kems[i]);
+        emit_row(first, "oneshot", kems[i], "keygen", 0, sample);
+        fprintf(stderr, "  encaps\n");
+        sample = time_calls(encaps_once, &job, kems[i]);
+        emit_row(first, "oneshot", kems[i], "encaps", job.ctlen, sample);
+        fprintf(stderr, "  decaps\n");
+        sample = time_calls(decaps_once, &job, kems[i]);
+        emit_row(first, "oneshot", kems[i], "decaps", job.ctlen, sample);
+        EVP_PKEY_free(job.pkey);
+    }
+}
+
 static void cpu_brand(char *buf, size_t n) {
     size_t len = n;
     if (sysctlbyname("machdep.cpu.brand_string", buf, &len, NULL, 0) != 0) {
@@ -298,7 +537,8 @@ static int json_escape(FILE *fp, const char *s) {
     return 0;
 }
 
-int main(void) {
+int main(int argc, char **argv) {
+    int oneshot_only = argc > 1 && strcmp(argv[1], "oneshot") == 0;
     unsigned char *plain;
     unsigned char *out;
     unsigned char key[32];
@@ -331,14 +571,16 @@ int main(void) {
     }
     fclose(urandom);
 
-    for (ci = 0; ci < sizeof CIPHERS / sizeof CIPHERS[0]; ci++) {
-        EVP_CIPHER *evp = EVP_CIPHER_fetch(NULL, CIPHERS[ci].fetch, NULL);
-        if (!evp) {
-            fprintf(stderr, "missing %s\n", CIPHERS[ci].fetch);
-            die("fetch");
+    if (!oneshot_only) {
+        for (ci = 0; ci < sizeof CIPHERS / sizeof CIPHERS[0]; ci++) {
+            EVP_CIPHER *evp = EVP_CIPHER_fetch(NULL, CIPHERS[ci].fetch, NULL);
+            if (!evp) {
+                fprintf(stderr, "missing %s\n", CIPHERS[ci].fetch);
+                die("fetch");
+            }
+            roundtrip(&CIPHERS[ci], evp, key, plain);
+            EVP_CIPHER_free(evp);
         }
-        roundtrip(&CIPHERS[ci], evp, key, plain);
-        EVP_CIPHER_free(evp);
     }
 
     cpu_brand(brand, sizeof brand);
@@ -355,6 +597,7 @@ int main(void) {
     fputs("    \"ivBytes\": 12\n", stdout);
     fputs("  },\n  \"rows\": [\n", stdout);
 
+    if (!oneshot_only) {
     for (ci = 0; ci < sizeof CIPHERS / sizeof CIPHERS[0]; ci++) {
         EVP_CIPHER *evp = EVP_CIPHER_fetch(NULL, CIPHERS[ci].fetch, NULL);
         EVP_CIPHER_CTX *ctx = EVP_CIPHER_CTX_new();
@@ -405,6 +648,9 @@ int main(void) {
         EVP_CIPHER_CTX_free(ctx);
         EVP_CIPHER_free(evp);
     }
+    }
+
+    emit_oneshot(&first, plain);
 
     fputs("\n  ]\n}\n", stdout);
     free(plain);
