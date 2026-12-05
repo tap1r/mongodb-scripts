@@ -1,6 +1,6 @@
 # Cipher analysis
 
-This knowledge base article is the CPU cost of sealing a message under the symmetric ciphers that meet the current NIST floor. Network compression is a different problem and is covered in [Compressor analysis](Compressor%20analysis.md). The TLS handshake, including key establishment, is paid once per connection and is not on these charts.
+This knowledge base article is the CPU cost of sealing a message under the symmetric ciphers that meet the current NIST floor. Network compression is a different problem and is covered in [Compressor analysis](Compressor%20analysis.md). The length charts are the record cipher. ML-DSA and ML-KEM are paid once per handshake, and those times are the [one-shot table](#one-shot).
 
 The floor is [SP 800-52 Rev. 2](https://csrc.nist.gov/pubs/sp/800/52/r2/final) (August 2019), still the TLS guideline in force, and [NIST IR 8547](https://csrc.nist.gov/pubs/ir/8547/final) (27 October 2026). AES-128, AES-192, and AES-256 stay approved. On 19 November 2026 NIST [decided to revise](https://csrc.nist.gov/News/2026/nist-will-revise-tls-guidelines) SP 800-52. The draft is not published and the announcement sets no deadline. The revision will require AEAD and a 128-bit minimum. The charts are that set.
 
@@ -17,6 +17,8 @@ AES-256-GCM takes about 16% longer. One 16 KiB record is 1.47 µs for AES-128-GC
 ChaCha20-Poly1305 takes between four and five times as long as AES-128-GCM. AES-128-CCM takes about six times as long on one record, and a little more on a long message. At 16 KiB those two are 6.7 µs and 9.1 µs. At 16 MiB they are 6.8 ms and 9.3 ms.
 
 Below about 1 KiB the five ciphers agree. A 256-byte seal is about 0.2 µs for AES-GCM, 0.3 µs for CCM, and 0.4 µs for ChaCha20-Poly1305. A command of that size will not show the choice. The gap opens as the record fills, and from 16 KiB up the order does not change.
+
+The handshake does show. One ML-DSA-65 signature is 294 µs, about the same as sealing 3.12 MiB with AES-128-GCM. The verify is 56.8 µs. ML-KEM-768 encapsulation is 14 µs. Those operations do not grow with the message, so they are a column beside the chart, not another line on it.
 
 Sealing 16 MiB in one shot, instead of 1,024 records, is about 5% faster for AES-GCM. The record split is a small tax. It does not change which cipher wins.
 
@@ -46,6 +48,26 @@ Throughput for the same seals. A TLS record holds 16 KiB, and the curves level o
 
 At one full record the rates are 10,608 MiB/s for AES-128-GCM, 9,866 for AES-192-GCM, 9,156 for AES-256-GCM, 2,322 for ChaCha20-Poly1305, and 1,714 for AES-128-CCM. At 16 MiB they are 11,431, 10,646, 9,841, 2,359, and 1,714. AES-128-GCM's rate is a little higher on the long message because the key schedule is paid once and then spread over 1,024 records.
 
+## One shot
+
+ML-DSA signs the handshake. ML-KEM establishes the key. A TLS 1.3 cipher suite is still the record AEAD in the charts above. `mldsa65` is the signature name, and `X25519MLKEM768` is the usual key-establishment group beside ML-KEM-768. The signature covers a fixed transcript, so its cost stays put while the record cost rises with the message.
+
+The equivalent column uses the AES-128-GCM rate at one full record, 10,608 MiB/s. It answers how much sealed data has the same CPU cost as that single operation.
+
+| Operation | When it is paid | CPU time | Same cost in AES-128-GCM |
+| --- | --- | ---: | ---: |
+| ML-DSA-65 keygen | once per key | 66.6 µs | 0.71 MiB |
+| ML-DSA-65 sign | each handshake, the signer | 294 µs | 3.12 MiB |
+| ML-DSA-65 verify | each handshake, the peer | 56.8 µs | 0.60 MiB |
+| ML-DSA-87 keygen | once per key | 90.3 µs | 0.96 MiB |
+| ML-DSA-87 sign | each handshake, the signer | 356 µs | 3.77 MiB |
+| ML-DSA-87 verify | each handshake, the peer | 90.3 µs | 0.96 MiB |
+| ML-KEM-768 keygen | once per key | 20.6 µs | 0.22 MiB |
+| ML-KEM-768 encaps | each handshake | 13.9 µs | 0.15 MiB |
+| ML-KEM-768 decaps | each handshake | 21.7 µs | 0.23 MiB |
+
+ML-DSA-65 is the signature this set of notes generates. ML-DSA-87 is the CNSA 2.0 signature. One ML-DSA-65 sign is about 200 records. A 16 MiB transfer, 1.40 ms of AES-128-GCM, is about five of those signatures, and the signature is not paid again on the same connection. A 256-byte command is still a 0.2 µs seal, so on a short connection the signature is the CPU cost.
+
 ## What to pick
 
 1. Offer `TLS_AES_128_GCM_SHA256`. It meets the NIST floor and it is the fastest cipher here.
@@ -53,7 +75,7 @@ At one full record the rates are 10,608 MiB/s for AES-128-GCM, 9,866 for AES-192
 3. Leave AES-192-GCM out of a TLS configuration. TLS 1.3 has no suite for it, and on this chart it is slower than AES-128-GCM.
 4. Keep `TLS_AES_128_CCM_SHA256` for a peer that can only do CCM. It is on the SP 800-52 list. On a full record it takes about six times as long as AES-128-GCM.
 5. Leave ChaCha20-Poly1305 off a configuration that follows SP 800-52. On this CPU it takes about five times as long as AES-128-GCM. A machine without AES instructions can reverse that ranking, so remeasure there before treating ChaCha20-Poly1305 as the fast choice.
-6. Below about 1 KiB, do not expect the choice to show up. Every cipher on the chart finishes in a fraction of a microsecond.
+6. Below about 1 KiB, do not expect the record-cipher choice to show up. Every cipher on the chart finishes in a fraction of a microsecond. The handshake still pays the [one-shot](#one-shot) signature.
 
 The handshake probe that checks which suite a server actually completes is in [TLS/SSL commands](SSL%20commands.md).
 
@@ -62,6 +84,8 @@ The handshake probe that checks which suite a server actually completes is in [T
 The machine is an Apple M5 Pro, arm64, with AES instructions. The library is OpenSSL 4.1.1 (1 December 2026), the Homebrew build. The ranking belongs to this CPU. A different processor, or a build without the AES instructions, can reorder ChaCha20-Poly1305 and the AES-GCM lines.
 
 The timed work is one seal: set the nonce, mix the associated data, encrypt, and take the tag. Thread CPU time is `CLOCK_THREAD_CPUTIME_ID`. Each point ran until it had accumulated at least 0.2 seconds and at least eight iterations. The payload is 16 MiB read from `/dev/urandom` once and then reused, so the generator is not part of the time. A round trip of a 1,024-byte record checked that the tag opens before the sweep.
+
+The one-shot rows use that same clock. ML-DSA signs and verifies 128 bytes, about a TLS 1.3 CertificateVerify, and the algorithm is the pure signature. A key is generated once outside the sign and verify loops. ML-KEM-768 encapsulation writes a 1,088-byte ciphertext. Each one-shot call includes its OpenSSL context setup. A sign is checked with a verify, and a decapsulation is checked against the shared secret, before the timed loop.
 
 Record mode is the chart. Bulk mode seals the buffer in one call with no associated data. At 16 KiB the two modes match, because that is already one record. At 16 MiB, AES-128-GCM bulk reaches 12,028 MiB/s against 11,431 MiB/s for the record split.
 

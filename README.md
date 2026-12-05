@@ -41,7 +41,7 @@ Live scripts are in [`src/`](src/). They run under **mongosh** 1.10 / 2.10+ (`mo
 
 * [Atomic backups using `fsyncLock()`](fsyncLock.md) — which single-mongod file backups are consistent, through 9.0.
 * [Compressor analysis](Compressor%20analysis.md) — how network compressors behave across message size and payload entropy, with a chart per carrier.
-* [Cipher analysis](Cipher%20analysis.md) — CPU time of the NIST AEAD record ciphers across message length, and which suite to offer.
+* [Cipher analysis](Cipher%20analysis.md) — CPU time of the NIST AEAD record ciphers across message length, the one-shot cost of ML-DSA and ML-KEM, and which suite to offer.
 * [Sweet32 protection in Ops Manager (Java)](Sweet32.md) — historical Ops Manager deny list for 3DES. Do not add it on a current Ops Manager.
 * [Command tool tips](Tool%20tips.md) — process and network commands used alongside these notes.
 

@@ -137,6 +137,15 @@
     {"mode": "bulk", "cipher": "ChaCha20-Poly1305", "bytes": 262144, "records": 1, "iterations": 2048, "cpuSeconds": 0.214385792, "seconds": 1.046805625e-04, "nsPerByte": 0.399325, "mebibytesPerSecond": 2388.217965},
     {"mode": "bulk", "cipher": "ChaCha20-Poly1305", "bytes": 1048576, "records": 1, "iterations": 512, "cpuSeconds": 0.216320375, "seconds": 4.225007324e-04, "nsPerByte": 0.402928, "mebibytesPerSecond": 2366.859802},
     {"mode": "bulk", "cipher": "ChaCha20-Poly1305", "bytes": 4194304, "records": 1, "iterations": 128, "cpuSeconds": 0.213012584, "seconds": 1.664160812e-03, "nsPerByte": 0.396767, "mebibytesPerSecond": 2403.613863},
-    {"mode": "bulk", "cipher": "ChaCha20-Poly1305", "bytes": 16777216, "records": 1, "iterations": 32, "cpuSeconds": 0.213431625, "seconds": 6.669738281e-03, "nsPerByte": 0.397547, "mebibytesPerSecond": 2398.894728}
+    {"mode": "bulk", "cipher": "ChaCha20-Poly1305", "bytes": 16777216, "records": 1, "iterations": 32, "cpuSeconds": 0.213431625, "seconds": 6.669738281e-03, "nsPerByte": 0.397547, "mebibytesPerSecond": 2398.894728},
+    {"mode": "oneshot", "cipher": "ML-DSA-65", "op": "keygen", "bytes": 0, "iterations": 4096, "cpuSeconds": 0.272644083, "seconds": 6.656349683e-05},
+    {"mode": "oneshot", "cipher": "ML-DSA-65", "op": "sign", "bytes": 128, "iterations": 1024, "cpuSeconds": 0.301057667, "seconds": 2.940016279e-04},
+    {"mode": "oneshot", "cipher": "ML-DSA-65", "op": "verify", "bytes": 128, "iterations": 4096, "cpuSeconds": 0.232682667, "seconds": 5.680729175e-05},
+    {"mode": "oneshot", "cipher": "ML-DSA-87", "op": "keygen", "bytes": 0, "iterations": 4096, "cpuSeconds": 0.369786750, "seconds": 9.027996826e-05},
+    {"mode": "oneshot", "cipher": "ML-DSA-87", "op": "sign", "bytes": 128, "iterations": 1024, "cpuSeconds": 0.364084500, "seconds": 3.555512695e-04},
+    {"mode": "oneshot", "cipher": "ML-DSA-87", "op": "verify", "bytes": 128, "iterations": 4096, "cpuSeconds": 0.369921583, "seconds": 9.031288647e-05},
+    {"mode": "oneshot", "cipher": "ML-KEM-768", "op": "keygen", "bytes": 0, "iterations": 16384, "cpuSeconds": 0.337253458, "seconds": 2.058431750e-05},
+    {"mode": "oneshot", "cipher": "ML-KEM-768", "op": "encaps", "bytes": 1088, "iterations": 16384, "cpuSeconds": 0.227703958, "seconds": 1.389794666e-05},
+    {"mode": "oneshot", "cipher": "ML-KEM-768", "op": "decaps", "bytes": 1088, "iterations": 16384, "cpuSeconds": 0.355895542, "seconds": 2.172214001e-05}
   ]
 }
