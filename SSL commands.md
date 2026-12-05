@@ -300,7 +300,7 @@ A printed suite is a handshake that completed. [SP 800-52 Rev. 2](https://csrc.n
 
 * **Protocol versions**
 
-  These keys turn a protocol version on or off. Cipher suites are the other Schannel list. `Disable-TlsCipherSuite` removes one suite: the TLS 1.2 suites that are CBC, or that use SHA-1, DSA, static key exchange, or RSA key transport. Keep the ECDHE AES-GCM suites and the TLS 1.3 AEAD suites.
+  These keys turn a protocol version on or off. Cipher suites are the other Schannel list. `Disable-TlsCipherSuite` removes one suite: the TLS 1.2 suites that are CBC, or that use SHA-1, DSA, static key exchange, or RSA key transport. Keep the ECDHE AES-GCM suites. Which TLS 1.3 AEAD to offer is in [Cipher analysis](Cipher%20analysis.md).
 
   TLS 1.0 and TLS 1.1 are off. TLS 1.2 stays on. Current Windows already turns TLS 1.3 on, and these keys leave that version alone. Restart Windows after importing the file.
 
