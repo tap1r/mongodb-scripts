@@ -1,8 +1,8 @@
 # Cipher analysis
 
-This knowledge base article is the CPU cost of sealing a message under the symmetric ciphers that meet the current NIST floor. Network compression is a different problem and is covered in [Compressor analysis](Compressor%20analysis.md). The length charts are the record cipher. ML-DSA and ML-KEM are paid once per handshake, and those times are the [one-shot table](#one-shot).
+This knowledge base article is the CPU cost of sealing a message under the symmetric ciphers that meet the NIST floor in [SP 800-52 Rev. 2](https://csrc.nist.gov/pubs/sp/800/52/r2/final) (August 2019) and [NIST IR 8547](https://csrc.nist.gov/pubs/ir/8547/final) (27 October 2026). The length charts are the record cipher. ML-DSA and ML-KEM are paid once per handshake, and those times are the [one-shot table](#one-shot).
 
-The floor is [SP 800-52 Rev. 2](https://csrc.nist.gov/pubs/sp/800/52/r2/final) (August 2019), still the TLS guideline in force, and [NIST IR 8547](https://csrc.nist.gov/pubs/ir/8547/final) (27 October 2026). AES-128, AES-192, and AES-256 stay approved. On 19 November 2026 NIST [decided to revise](https://csrc.nist.gov/News/2026/nist-will-revise-tls-guidelines) SP 800-52. The draft is not published and the announcement sets no deadline. The revision will require AEAD and a 128-bit minimum. The charts are that set.
+SP 800-52 Rev. 2 is still the TLS guideline in force. AES-128, AES-192, and AES-256 stay approved. On 19 November 2026 NIST [decided to revise](https://csrc.nist.gov/News/2026/nist-will-revise-tls-guidelines) SP 800-52. The draft is not published and the announcement sets no deadline. The revision will require AEAD and a 128-bit minimum. The charts are that set.
 
 SP 800-52 Rev. 2 section 3.3.1.2 allows four TLS 1.3 suites: `TLS_AES_128_GCM_SHA256`, `TLS_AES_256_GCM_SHA384`, `TLS_AES_128_CCM_SHA256`, and `TLS_AES_128_CCM_8_SHA256`. It prefers a full tag over CCM_8, so CCM_8 is not on the chart. A suite that does not appear in that publication is not for government use. ChaCha20-Poly1305 is a TLS 1.3 suite and is not on that list. It is here so its cost is visible. AES-192-GCM is an approved bulk cipher and has no TLS 1.3 suite. It is here as the middle key size.
 
@@ -81,7 +81,7 @@ The handshake probe that checks which suite a server actually completes is in [T
 
 ## Notes
 
-The machine is an Apple M5 Pro, arm64, with AES instructions. The library is OpenSSL 4.1.1 (1 December 2026), the Homebrew build. The ranking belongs to this CPU. A different processor, or a build without the AES instructions, can reorder ChaCha20-Poly1305 and the AES-GCM lines.
+On an Apple M5 Pro chipset. The library is OpenSSL 4.1.1 (1 December 2026), the Homebrew build. The ranking belongs to this CPU. A different processor, or a build without the AES instructions, can reorder ChaCha20-Poly1305 and the AES-GCM lines.
 
 The timed work is one seal: set the nonce, mix the associated data, encrypt, and take the tag. Thread CPU time is `CLOCK_THREAD_CPUTIME_ID`. Each point ran until it had accumulated at least 0.2 seconds and at least eight iterations. The payload is 16 MiB read from `/dev/urandom` once and then reused, so the generator is not part of the time. A round trip of a 1,024-byte record checked that the tag opens before the sweep.
 
