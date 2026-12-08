@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT
 /*
  *  Name: "mdblib.js"
  *  Version: "1.6.0"

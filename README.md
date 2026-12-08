@@ -48,3 +48,7 @@ Live scripts are in [`src/`](src/). They run under **mongosh** 1.10 / 2.10+ (`mo
 ## Legacy
 
 The last dual-shell (`mongo` / mongosh) tree is the [legacy mongo shell snapshot](legacy/mongo-shell/README.md), cut 2026-09-01 at tag `legacy-mongo-shell`. It is unmaintained. Pair those files with archived `mdblib.js` v0.15.10.
+
+## Licence
+
+This project is licensed under the [MIT Licence](LICENSE). See [DISCLAIMER.md](DISCLAIMER.md) for the no-warranty notice that applies to these scripts.

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT
 /*
  *  Name: "compact.js"
  *  Version: "0.2.15"

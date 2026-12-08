@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT
 /*
  *  Name: "explainHisto.js"
  *  Version: "0.1.5"

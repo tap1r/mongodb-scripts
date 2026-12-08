@@ -1,4 +1,5 @@
 #!/bin/bash
+# SPDX-License-Identifier: MIT
 # Replay the saved command transcripts through srvatlas.sh on bash 3.2.
 # The transcripts use cluster.example.mongodb.net and 203.0.113.10.
 set -u

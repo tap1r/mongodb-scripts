@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT
 (async() => {
    /*
     *  Name: "discovery.js"

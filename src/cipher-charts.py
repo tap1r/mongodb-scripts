@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MIT
 """Draw the cipher-analysis charts from cipher-analysis.json.
 
 Needs matplotlib. The system Python does not have it. A temporary venv is

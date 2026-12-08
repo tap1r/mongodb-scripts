@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT
 /*
  *  Name: "oplogchurn.js"
  *  Version: "0.7.0"

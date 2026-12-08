@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT
 /*
  *  Name: "docSizes.js"
  *  Version: "0.1.34"

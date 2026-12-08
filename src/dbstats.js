@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT
 /*
  *  Name: "dbstats.js"
  *  Version: "1.2.22"

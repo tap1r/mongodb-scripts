@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT
 /*
  *  Name: "schema-import.js"
  *  Version: "0.1.8"

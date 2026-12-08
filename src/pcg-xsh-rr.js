@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT
 /*
  *  Name: "pcg-xsh-rr.js"
  *  Description: "PCG-XSH-RR 32-bit generator"
