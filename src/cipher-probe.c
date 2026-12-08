@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT
 /* Time one seal of a random buffer under the AEAD ciphers NIST still
  * allows for TLS, plus ChaCha20-Poly1305. Record mode splits the buffer
  * into 16 KiB records. Bulk mode seals the buffer once.

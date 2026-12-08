@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT
 // Testing implementation for Compressor analysis.md.
 // Libraries: rustc 1.99.1, snap 1.1.2, flate2 1.1.11 on miniz_oxide, zstd 0.14.4.
 // Level options were read from Rust mongodb 3.10.1. This probe does not link that crate.

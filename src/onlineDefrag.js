@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT
 /*
  *  Name: "onlineDefrag.js"
  *  Version: "1.8.0"

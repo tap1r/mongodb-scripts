@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
 """Render the charts linked from Compressor analysis.md.
 
 Reads compressor-analysis.json at the repository root and writes the PNGs

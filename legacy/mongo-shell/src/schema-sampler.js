@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT
 /*
  *  Name: "schema-sampler.js"
  *  Version: "0.2.16"

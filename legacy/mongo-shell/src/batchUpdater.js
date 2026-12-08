@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT
 /*
  *  Name: "batchUpdater.js"
  *  Version: "0.1.6"

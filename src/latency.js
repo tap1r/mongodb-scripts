@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT
 /*
  *  Name: "latency.js"
  *  Version: "0.5.0"

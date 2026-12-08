@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT
 /*
  *  Name: "pcg-xsh-rr.js"
  *  Legacy archive line: as-is (no Version field). PCG RNG helper; freeze as-is

@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
 # Name: "srvatlas.sh"
 # Version: "1.0.0"
 # Description: Atlas/SRV cluster name/connection validator

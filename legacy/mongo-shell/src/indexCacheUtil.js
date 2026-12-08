@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT
 /*
  *  Name: "indexCacheUtil.js"
  *  Version: "0.1.5"

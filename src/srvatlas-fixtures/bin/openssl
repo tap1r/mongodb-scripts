@@ -1,4 +1,5 @@
 #!/bin/bash
+# SPDX-License-Identifier: MIT
 # Serves the saved handshake transcript, or a short local cipher list.
 D=${SRVATLAS_FIXTURE_DIR:?}
 cmd=$1

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT
 /*
  *  Name: "fuzzer.js"
  *  Version: "0.6.43"

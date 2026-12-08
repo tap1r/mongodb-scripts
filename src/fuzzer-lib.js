@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT
 /*
  *  Name: "fuzzer-lib.js"
  *  Description: document generators loaded by fuzzer.js after mdblib.js
