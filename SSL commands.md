@@ -55,6 +55,8 @@ These commands are OpenSSL 3 and OpenSSL 4. On macOS run the Homebrew `openssl` 
 
 An ML-DSA-65 private CA and member certificate, for OpenSSL 3.5 and later, is in [ML-DSA](ML-DSA.md). The RSA and P-384 bundles below are the ones `certificateKeyFile` uses with the platform TLS library on current `mongod` builds.
 
+`openssl req -x509` marks these certificates `CA:TRUE` unless `basicConstraints` says otherwise. The `mlaunch` line above uses the same file as `tlsCAFile`, so that certificate is the trust anchor. A member certificate that is not the trust anchor sets `CA:FALSE`, as in [ML-DSA](ML-DSA.md).
+
 * **Self-signed RSA certificate (PKCS#8, SAN, EKU)**
 
   ```bash
@@ -240,7 +242,17 @@ openssl x509 -inform der -in DigiCertSHA2SecureServerCA.crt -out DigiCertSHA2Sec
 
 ## **Cipher handshaking tests against TLS server**
 
-A printed suite is a handshake that completed. [SP 800-52 Rev. 2](https://csrc.nist.gov/pubs/sp/800/52/r2/final) (August 2019) is the TLS guideline still in force, and it disallows TLS 1.0 and TLS 1.1 on government-only servers. Section 3.1 requires servers to support TLS 1.3 as of 1 January 2024. Support TLS 1.3, and keep TLS 1.2 where a client still needs it. On 19 November 2026 NIST [decided to revise it](https://csrc.nist.gov/News/2026/nist-will-revise-tls-guidelines). The draft is not published, and that announcement sets no deadline. The revision will not generally allow TLS 1.0 or TLS 1.1, will say that servers may support TLS 1.2, and will deprecate or disallow TLS 1.2 suites that use SHA-1, DSA, static key exchange, or RSA key exchange. Symmetric encryption has to be AEAD, at a 128-bit minimum. ECDHE with AES-GCM stays inside that floor, and so do the TLS 1.3 AEAD suites. AES-128 stays approved ([NIST IR 8547](https://csrc.nist.gov/pubs/ir/8547/final), 27 October 2026). The CPU cost of those record ciphers, and which suite to offer, is in [Cipher analysis](Cipher%20analysis.md).
+A printed suite is a handshake that completed. [SP 800-52 Rev. 2](https://csrc.nist.gov/pubs/sp/800/52/r2/final) (August 2019) is the TLS guideline still in force, and it disallows TLS 1.0 and TLS 1.1 on government-only servers. Section 3.1 requires servers to support TLS 1.3 as of 1 January 2024. Support TLS 1.3, and keep TLS 1.2 where a client still needs it.
+
+```yaml
+net:
+    tls:
+        disabledProtocols: TLS1_0,TLS1_1
+```
+
+TLS 1.2 and TLS 1.3 stay enabled. The gRPC listener ignores `tlsDisabledProtocols`. See [gRPC](gRPC.md).
+
+On 19 November 2026 NIST [decided to revise it](https://csrc.nist.gov/News/2026/nist-will-revise-tls-guidelines). The draft is not published, and that announcement sets no deadline. The revision will not generally allow TLS 1.0 or TLS 1.1, will say that servers may support TLS 1.2, and will deprecate or disallow TLS 1.2 suites that use SHA-1, DSA, static key exchange, or RSA key exchange. Symmetric encryption has to be AEAD, at a 128-bit minimum. ECDHE with AES-GCM stays inside that floor, and so do the TLS 1.3 AEAD suites. AES-128 stays approved ([NIST IR 8547](https://csrc.nist.gov/pubs/ir/8547/final), 27 October 2026). The CPU cost of those record ciphers, and which suite to offer, is in [Cipher analysis](Cipher%20analysis.md).
 
 * **_nmap_ script**
 
@@ -276,6 +288,8 @@ A printed suite is a handshake that completed. [SP 800-52 Rev. 2](https://csrc.n
   ```
 
 ## **x509 _clusterauth_ and client authentication**
+
+Since April 2026, a new certificate from a public CA does not include `clientAuth`. Membership authentication and x.509 clients need that extended key usage from a private CA. See [FIPS cert generation](FIPS%20cert%20generation.md).
 
 * **Validate client certificate purpose from PEM file**
 

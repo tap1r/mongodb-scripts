@@ -89,7 +89,7 @@ If the CA returns a PKCS#1 key, wrap it with the steps above. The wrap does not 
 
 ### Point mongod at the bundle
 
-`net.tls.FIPSMode` is MongoDB Enterprise. A Community binary rejects the option. `net.tls.certificateKeyFile` is the TLS PEM. `PEMKeyFile` belongs under the old `net.ssl` block. If the PKCS#8 key is encrypted, set `certificateKeyFilePassword`. The same PKCS#8 rules apply to `net.tls.clusterFile` when membership uses a separate PEM.
+`net.tls.FIPSMode` is MongoDB Enterprise. A Community binary rejects the option. `net.tls.certificateKeyFile` is the TLS PEM. `PEMKeyFile` belongs under the old `net.ssl` block. If the PKCS#8 key is encrypted, set `certificateKeyFilePassword`. A Windows `mongod` rejects an encrypted PEM, so the key file on Windows stays unencrypted. The same PKCS#8 rules apply to `net.tls.clusterFile` when membership uses a separate PEM.
 
 ```yaml
 net:
