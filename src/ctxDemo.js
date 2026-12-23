@@ -2,14 +2,14 @@
 (async() => {
    /*
     *  Name: "ctxDemo.js"
-    *  Version: "0.2.4"
+    *  Version: "0.2.5"
     *  Description: "demonstrates db injection after load() — lexical scope vs mdblib.for(db)"
     *  Disclaimer: "https://raw.githubusercontent.com/tap1r/mongodb-scripts/master/DISCLAIMER.md"
     *  Authors: ["tap1r <luke.prochazka@gmail.com>"]
     *  Roadmap: "https://raw.githubusercontent.com/tap1r/mongodb-scripts/master/ROADMAP.md" (required context)
     *
     *  Legacy archive line: v0.1.0 in legacy/mongo-shell is the frozen sketch
-    *  (it still falls back to isMaster). This live file is v0.2.4 on the
+    *  (it still falls back to isMaster). This live file is v0.2.5 on the
     *  mongosh line. See ROADMAP.md → ctxDemo.js.
     *
     *  Notes:
@@ -18,9 +18,9 @@
     *  - section 8 loads mdblib.js when for() is not already loaded, from
     *    $MDBLIB, ~/.mongodb, or the working directory. It prints pass or fail
     *    for name, identity, the lexical trap, a shared snapshot, scope,
-    *    serverVer, fCV, host, and isSharded on the shell client. It does
-    *    not throw. A missing file skips it. An already loaded library is
-    *    left in place
+    *    serverVer, fCV, host, isSharded, stats, and collStats on the shell
+    *    client. It does not throw. A missing file skips it. An already
+    *    loaded library is left in place
     *  - hello() only. No isMaster fallback (SERVER-49989; replies differ)
     *  - sibling getSiblingDB() handles share one Mongo client
     *  - a targeted context is a directConnection client to one hello.hosts
@@ -672,7 +672,7 @@
    banner('8. Real mdblib on the shell client');
    explain(`
    Use case: load mdblib.js and check name, identity, the lexical trap, a
-   shared snapshot, scope, serverVer, fCV, and host on the shell client.
+   shared snapshot, scope, serverVer, fCV, host, stats, and collStats on the shell client.
    parent and admin are siblings. Read pass or fail on each line.
    Restriction: shell hello() and stats() stay synchronous, so this section
    does not repeat section 5. Section 5's overlap stays on the stand-in.
@@ -910,6 +910,76 @@
                   );
                }
             }
+         }
+
+         const hasStats = typeof parentFacade.stats === 'function'
+            && typeof adminFacade.stats === 'function';
+         if (!hasStats) {
+            console.log('skip  this mdblib has for() and no stats()');
+         } else {
+            const statsParent = call(() => parentFacade.stats());
+            const statsAdmin = call(() => adminFacade.stats());
+            const parentDoc = statsParent.ok ? (statsParent.value || {}) : null;
+            const adminDoc = statsAdmin.ok ? (statsAdmin.value || {}) : null;
+            check(
+               'for(parent).stats().name is the shell database',
+               !!(parentDoc && parentDoc.name === parent.getName() && !parentDoc.statsError
+                  && typeof parentDoc.dataSize === 'number'),
+               statsParent.ok ? (parentDoc && (parentDoc.statsError || parentDoc.name)) : statsParent.error
+            );
+            check(
+               'for(admin).stats().name is admin',
+               !!(adminDoc && adminDoc.name === 'admin' && !adminDoc.statsError
+                  && typeof adminDoc.dataSize === 'number'),
+               statsAdmin.ok ? (adminDoc && (adminDoc.statsError || adminDoc.name)) : statsAdmin.error
+            );
+            if (parent.getName() === 'admin') {
+               check(
+                  'shell database is admin and both stats documents name admin',
+                  !!(parentDoc && adminDoc && parentDoc.name === 'admin' && adminDoc.name === 'admin')
+               );
+            } else {
+               check(
+                  'stats names differ',
+                  !!(parentDoc && adminDoc && parentDoc.name !== adminDoc.name),
+                  `${parentDoc && parentDoc.name} / ${adminDoc && adminDoc.name}`
+               );
+            }
+            let trappedStats = null;
+            (function shadowStats() {
+               const db = admin;
+               void db;
+               trappedStats = call(() => $stats());
+            })();
+            const trappedName = trappedStats && trappedStats.ok && trappedStats.value
+               ? trappedStats.value.name : null;
+            check(
+               '$stats() inside const db = admin still names the shell database',
+               !!(trappedStats && trappedStats.ok && trappedName === parent.getName()
+                  && (parent.getName() === 'admin' || trappedName !== 'admin')),
+               trappedStats && trappedStats.ok ? trappedName : (trappedStats && trappedStats.error)
+            );
+         }
+
+         if (typeof adminFacade.collStats !== 'function') {
+            console.log('skip  this mdblib has for() and no collStats()');
+         } else {
+            let collDoc = null;
+            let collError = null;
+            try {
+               collDoc = await adminFacade.collStats('system.version');
+            } catch (e) {
+               collError = scrub(e && (e.errmsg || e.message) || e);
+            }
+            const collNames = collDoc && Array.isArray(collDoc.name)
+               ? collDoc.name.map(String)
+               : (collDoc && collDoc.name != null ? [String(collDoc.name)] : []);
+            check(
+               'for(admin).collStats(system.version) names admin.system.version',
+               !collError && !!collDoc && !collDoc.statsError
+                  && collNames.some(ns => ns === 'admin.system.version'),
+               collError || (collDoc && collDoc.statsError) || collNames.join(',') || 'no document'
+            );
          }
 
          if (typeof parentFacade.snapshot !== 'function' || typeof adminFacade.snapshot !== 'function') {

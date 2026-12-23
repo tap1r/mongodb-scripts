@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 /*
  *  Name: "mdblib.js"
- *  Version: "2.2.0"
+ *  Version: "2.3.0"
  *  Description: mongosh shell helper library
  *  Disclaimer: https://raw.githubusercontent.com/tap1r/mongodb-scripts/master/DISCLAIMER.md
  *  Authors: ["tap1r <luke.prochazka@gmail.com>"]
@@ -12,8 +12,12 @@
  *  This file is mongosh-only. TopologySnapshot.fromSession() lists cluster
  *  identity; materializeNodes({ depth }) gathers remotes via child Mongo()
  *  (no load of discovery.js). resolveOptions overlays JSONC then --eval.
- *  2.2.0: for(handle) also binds serverVer, serverVerString, fCV, host, and
- *  isSharded. They read that client's snapshot slot. Free serverVer(),
+ *  2.3.0: for(handle) also binds stats and collStats. stats is the full $stats
+ *  document on that Database. collStats is $collStats on that Database.
+ *  Free $stats() and $collStats() stay the shell session. A bound call
+ *  uses that client's hello for read preference and does not read the
+ *  global readPref. 2.2.0 binds serverVer, serverVerString, fCV, host,
+ *  and isSharded on that client's snapshot slot. Free serverVer(),
  *  fCV(), and isSharded() stay the shell session. 2.1.0 binds identity
  *  and scope on shell commands. scope is dbStats on that database and is
  *  not stored on the snapshot. 2.0.0 binds hello, name, and snapshot.
@@ -28,7 +32,7 @@
 if (typeof __lib === 'undefined') (
    __lib = {
       "name": "mdblib.js",
-      "version": "2.2.0"
+      "version": "2.3.0"
    });
 
 /*  Notes:
@@ -1437,7 +1441,7 @@ async function withChildSession(mongo, fn) {
     *  snapshot fields. The child entry starts cold. __collStatsOnMongos is
     *  still one global and is restored with db. materializeNodes uses this.
     *  mdblib.for(handle) binds hello, name, snapshot, identity, scope,
-    *  serverVer, fCV, and host for this Database.
+    *  serverVer, fCV, host, stats, and collStats for this Database.
     */
    const parentDb = db;
    const parentCollStats = __collStatsOnMongos;
@@ -1683,8 +1687,8 @@ class TopologySnapshot {
       /*
        *  Connect to advertised remotes and run gather(node) on each child
        *  session. Serial (global db via withChildSession). for(handle) binds
-       *  hello, name, snapshot, identity, scope, serverVer, fCV, and host.
-       *  Overlapping child gathers stay TABLED.
+       *  hello, name, snapshot, identity, scope, serverVer, fCV, host, stats,
+       *  and collStats. Overlapping child gathers stay TABLED.
        *  Shared-tier /
        *  serverless / standalone are a no-op (M0/Flex compact/autoCompact
        *  cannot run; serverless has no replica seeds). Connecting node is
@@ -2579,6 +2583,7 @@ function scopeOn(handle) {
    /*
     *  dbStats for this Database only. Not stored on the Mongo snapshot.
     *  scale 1. $stats() remains the shell helper and the full document.
+    *  for(handle).stats is that document on the bound Database.
     */
    const target = databaseOf(handle);
    const dbName = target.getName();
@@ -2605,6 +2610,7 @@ mdblib = {
        *  Shell commands stay synchronous. identity and scope are not cached
        *  as a second snapshot. scope is not stored on the Mongo client.
        *  serverVer, fCV, host, and isSharded read this client's slot.
+       *  stats and collStats run on this Database.
        */
       const target = databaseOf(handle);
       return {
@@ -2618,7 +2624,11 @@ mdblib = {
          "serverVerString": () => serverVerString(target),
          "fCV": (ver) => fCVOn(target, ver),
          "host": () => hostOn(target),
-         "isSharded": () => isShardedOn(target)
+         "isSharded": () => isShardedOn(target),
+         "stats": (dbName) => $stats(dbName, target),
+         "collStats": (collName, owningShardCache) => $collStats(
+            target.getName(), collName, owningShardCache, target
+         )
       };
    },
    identity(handle) {
@@ -2635,13 +2645,14 @@ function isAtlasPlatform(type = null) {
    return platform == type;
 }
 
-function hidesDbStatsFreeStorage() {
+function hidesDbStatsFreeStorage(handle) {
    /*
     *  Atlas M0/Flex (sharedTier) and serverless omit reusable bytes on db.stats().
     *  A 0 from that command is not an empty free list. Collection $collStats may
     *  still expose WT block-manager reuse; dbstats rolls those up as a lower bound.
+    *  No argument reads the shell client. A Database reads that client.
     */
-   const platform = sessionSnapshot().atlasPlatform;
+   const platform = sessionSnapshot(handle).atlasPlatform;
    return platform === 'sharedTier' || platform === 'serverless';
 }
 
@@ -3126,35 +3137,41 @@ function dbStatsErrorStub(dbName, e) {
    };
 }
 
-function dbStatsCommandSpec() {
+function dbStatsCommandSpec(handle) {
    // MONGOSH-1108 (mongosh v1.2.0) & SERVER-62277 (mongod v5.0.6)
-   return (serverVer('5.0.6') && shellVer(1.2))
+   return (serverVerOn(handle, '5.0.6') && shellVer(1.2))
       ? { "dbStats": 1, "freeStorage": 1, "scale": 1 }
       : { "dbStats": 1, "scale": 1 };
 }
 
-function $stats(dbName = db.getName()) {
-   /*
-    *  stats() wrapper (sync). Overlapped gathers use fetchDbStats.
-    */
-   let stats;
-   try {
-      stats = db.getSiblingDB(dbName).stats( // max precision due to SERVER-69036
-         (serverVer('5.0.6') && shellVer(1.2))
-            ? { "freeStorage": 1, "scale": 1 } : 1
-      );
-   } catch (e) {
-      return dbStatsErrorStub(dbName, e);
-   }
-   return normalizeDbStatsDoc(stats, dbName);
+function statsScale(handle) {
+   return (serverVerOn(handle, '5.0.6') && shellVer(1.2))
+      ? { "freeStorage": 1, "scale": 1 } : 1;
 }
 
-function normalizeDbStatsDoc(stats, dbName) {
+function $stats(dbName, handle) {
+   /*
+    *  stats() wrapper (sync). Overlapped gathers use fetchDbStats.
+    *  No database argument uses the shell db. A Database in the second
+    *  argument is the client. for(handle).stats closes over that Database.
+    */
+   const target = databaseOf(handle);
+   const name = (dbName == null) ? target.getName() : dbName;
+   let stats;
+   try {
+      stats = target.getSiblingDB(name).stats(statsScale(target)); // max precision due to SERVER-69036
+   } catch (e) {
+      return dbStatsErrorStub(name, e);
+   }
+   return normalizeDbStatsDoc(stats, name, target);
+}
+
+function normalizeDbStatsDoc(stats, dbName, handle) {
    stats = stats || {};
    stats.name = dbName;
    delete stats.db;
    // Atlas M0/Flex hide WT free-space; a 0 here is not an empty free list.
-   const hideFree = hidesDbStatsFreeStorage();
+   const hideFree = hidesDbStatsFreeStorage(handle);
    if (stats.hasOwnProperty('raw')) { // detect sharded db.stats()
       stats.collections = [];
       stats.views = [];
@@ -3266,18 +3283,22 @@ function driverListCollections(handle, filter, options) {
    return dbh.listCollections(filter || {}, opts);
 }
 
-async function fetchDbStats(dbName = db.getName()) {
+async function fetchDbStats(dbName, handle) {
    /*
     *  Async $stats. driver command() + awaitPlain so mapPool overlaps.
     *  Same normalised document as $stats. $stats stays the sync helper.
+    *  No database argument uses the shell db. A Database in the second
+    *  argument is the client.
     */
+   const target = databaseOf(handle);
+   const name = (dbName == null) ? target.getName() : dbName;
    try {
       const stats = await awaitPlain(
-         driverCommand(db.getSiblingDB(dbName), dbStatsCommandSpec())
+         driverCommand(target.getSiblingDB(name), dbStatsCommandSpec(target))
       );
-      return normalizeDbStatsDoc(stats, dbName);
+      return normalizeDbStatsDoc(stats, name, target);
    } catch (e) {
-      return dbStatsErrorStub(dbName, e);
+      return dbStatsErrorStub(name, e);
    }
 }
 
@@ -3301,32 +3322,39 @@ async function fetchCollectionInfos(dbName = db.getName(), filter = {}, options)
    return Array.isArray(infos) ? infos : [];
 }
 
-async function collStatsOnMongos() {
+async function collStatsOnMongos(handle) {
+   /*
+    *  Shell calls share one flag so a member swap can clear it.
+    *  A Database argument reads that client's snapshot and leaves the flag.
+    */
+   if (handle && typeof handle.adminCommand === 'function') return isShardedOn(handle);
    if (__collStatsOnMongos != null) return __collStatsOnMongos;
    __collStatsOnMongos = !!(await awaitPlain(isSharded()));
    return __collStatsOnMongos;
 }
 
-async function configFindOne(collName, filter) {
-   return awaitPlain(db.getSiblingDB('config').getCollection(collName).findOne(filter));
+async function configFindOne(collName, filter, handle) {
+   const target = databaseOf(handle);
+   return awaitPlain(target.getSiblingDB('config').getCollection(collName).findOne(filter));
 }
 
-async function configDistinct(collName, field, filter) {
-   return awaitPlain(db.getSiblingDB('config').getCollection(collName).distinct(field, filter));
+async function configDistinct(collName, field, filter, handle) {
+   const target = databaseOf(handle);
+   return awaitPlain(target.getSiblingDB('config').getCollection(collName).distinct(field, filter));
 }
 
-async function shardsFromConfigNs(ns) {
+async function shardsFromConfigNs(ns, handle) {
    const collDoc = await configFindOne('collections', {
       "$or": [{ "_id": ns }, { "ns": ns }],
       "dropped": { "$ne": true }
-   });
+   }, handle);
    if (!collDoc) return [];
    const chunkFilter = collDoc.uuid ? { "uuid": collDoc.uuid } : { "ns": ns };
-   const shards = await configDistinct('chunks', 'shard', chunkFilter);
+   const shards = await configDistinct('chunks', 'shard', chunkFilter, handle);
    return Array.isArray(shards) ? shards.filter(s => typeof s === 'string' && s.length) : [];
 }
 
-async function collectionOwningShardIds(dbName, collName, cache) {
+async function collectionOwningShardIds(dbName, collName, cache, handle) {
    /*
     *  Shards that own this NS. A non-empty catalogShards seed already in
     *  the cache wins. Otherwise config.chunks (uuid/ns), timeseries buckets,
@@ -3339,12 +3367,12 @@ async function collectionOwningShardIds(dbName, collName, cache) {
    if (useCache && cache.has(ns)) return cache.get(ns);
    let ids = null;
    try {
-      ids = await shardsFromConfigNs(ns);
+      ids = await shardsFromConfigNs(ns, handle);
       if (!ids.length && collName && !String(collName).startsWith('system.buckets.')) {
-         ids = await shardsFromConfigNs(`${dbName}.system.buckets.${collName}`);
+         ids = await shardsFromConfigNs(`${dbName}.system.buckets.${collName}`, handle);
       }
       if (!ids.length) {
-         const dbDoc = await configFindOne('databases', { "_id": dbName });
+         const dbDoc = await configFindOne('databases', { "_id": dbName }, handle);
          if (dbDoc && typeof dbDoc.primary === 'string' && dbDoc.primary) ids = [dbDoc.primary];
       }
       if (!ids.length) ids = null;
@@ -3355,7 +3383,7 @@ async function collectionOwningShardIds(dbName, collName, cache) {
    return ids;
 }
 
-async function markPartialShardStats(doc, dbName, collName, cache) {
+async function markPartialShardStats(doc, dbName, collName, cache, handle) {
    /*
     *  $group only sees shards that returned. Compare that set to the
     *  collection's owning shards, not cluster-wide listShards — a NS on a
@@ -3366,8 +3394,8 @@ async function markPartialShardStats(doc, dbName, collName, cache) {
    const ids = Array.isArray(doc.shards)
       ? [...new Set(doc.shards.filter(s => typeof s === 'string' && s.length))]
       : [];
-   if (ids.length && await collStatsOnMongos()) {
-      const owning = await collectionOwningShardIds(dbName, collName, cache);
+   if (ids.length && await collStatsOnMongos(handle)) {
+      const owning = await collectionOwningShardIds(dbName, collName, cache, handle);
       if (Array.isArray(owning) && owning.length) {
          const got = new Set(ids);
          if (owning.some(id => !got.has(id))) {
@@ -3639,7 +3667,18 @@ async function listCatalogSnapshot(mode = 'auto', opts = {}) {
    return catalogSnapshotResult('legacy', [], false);
 }
 
-async function $collStats(dbName = db.getName(), collName = '', owningShardCache = null) {
+function collStatsReadPreference(handle) {
+   /*
+    *  Shell $collStats keeps the global readPref when a script set one.
+    *  A Database argument uses that client's hello and leaves readPref.
+    */
+   const bound = handle && typeof handle.adminCommand === 'function';
+   if (!bound && typeof readPref !== 'undefined') return readPref;
+   const helloDoc = bound ? helloOn(handle) : hello();
+   return helloDoc.secondary ? 'secondaryPreferred' : 'primaryPreferred';
+}
+
+async function $collStats(dbName, collName = '', owningShardCache = null, handle) {
    /*
     *  $collStats wrapper. Always a Promise — await the call.
     *  Live aggregate cursors are thenable; awaiting the cursor drains it.
@@ -3647,15 +3686,17 @@ async function $collStats(dbName = db.getName(), collName = '', owningShardCache
     *  Per-index shard merge: the first row is renamed to storageSize /
     *  freeStorageSize; later shards must sum those renamed fields. Summing
     *  "file size in bytes" on the accumulator keeps only the last shard.
+    *  No database argument uses the shell db. A Database in the fourth
+    *  argument is the client. for(handle).collStats closes over that Database.
     */
-   const namespace = db.getSiblingDB(dbName).getCollection(collName);
+   const target = databaseOf(handle);
+   const name = (dbName == null) ? target.getName() : dbName;
+   const namespace = target.getSiblingDB(name).getCollection(collName);
    const options = {
       "allowDiskUse": true,
       "cursor": { "batchSize": 1 }, // eliminates getMore roundtrip, we expect only a single document
       "readConcern": { "level": "local" },
-      "readPreference": (typeof readPref !== 'undefined') ? readPref
-         : (hello().secondary) ? 'secondaryPreferred'
-            : 'primaryPreferred',
+      "readPreference": collStatsReadPreference(handle),
       "comment": `run by ${__lib.name} sharding compatible $collStats wrapper`
    };
    const pipeline = [
@@ -4032,7 +4073,7 @@ async function $collStats(dbName = db.getName(), collName = '', owningShardCache
    try {
       const docs = await drainAggCursor(namespace.aggregate(pipeline, options));
       results = docs[0];
-      results = await markPartialShardStats(results, dbName, collName, owningShardCache);
+      results = await markPartialShardStats(results, name, collName, owningShardCache, handle);
    } catch (e) {
       results = collStatsStub(isUnauthorizedError(e) ? 'unauthorized' : 'unavailable', e);
    }
