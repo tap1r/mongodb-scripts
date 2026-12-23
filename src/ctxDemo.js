@@ -2,14 +2,14 @@
 (async() => {
    /*
     *  Name: "ctxDemo.js"
-    *  Version: "0.2.7"
+    *  Version: "0.2.8"
     *  Description: "demonstrates db injection after load() — lexical scope vs mdblib.for(db)"
     *  Disclaimer: "https://raw.githubusercontent.com/tap1r/mongodb-scripts/master/DISCLAIMER.md"
     *  Authors: ["tap1r <luke.prochazka@gmail.com>"]
     *  Roadmap: "https://raw.githubusercontent.com/tap1r/mongodb-scripts/master/ROADMAP.md" (required context)
     *
     *  Legacy archive line: v0.1.0 in legacy/mongo-shell is the frozen sketch
-    *  (it still falls back to isMaster). This live file is v0.2.7 on the
+    *  (it still falls back to isMaster). This live file is v0.2.8 on the
     *  mongosh line. See ROADMAP.md → ctxDemo.js.
     *
     *  Notes:
@@ -19,8 +19,10 @@
     *    $MDBLIB, ~/.mongodb, or the working directory. It prints pass or fail
     *    for name, identity, the lexical trap, a shared snapshot, scope,
     *    serverVer, fCV, host, isSharded, stats, collStats, databases,
-    *    collections, and catalog on the shell client. It does not throw.
-    *    A missing file skips it. An already loaded library is left in place
+    *    collections, and catalog on the shell client. On a shared tier a
+    *    hidden admin or system.version passes when the siblings agree.
+    *    It does not throw. A missing file skips it. An already loaded
+    *    library is left in place
     *  - hello() only. No isMaster fallback (SERVER-49989; replies differ)
     *  - sibling getSiblingDB() handles share one Mongo client
     *  - a targeted context is a directConnection client to one hello.hosts
@@ -677,6 +679,8 @@
    parent and admin are siblings. Read pass or fail on each line.
    Restriction: shell hello() and stats() stay synchronous, so this section
    does not repeat section 5. Section 5's overlap stays on the stand-in.
+   On a shared tier a hidden admin or system.version passes when the
+   siblings agree. A local server still requires those names.
    A missing file skips the checks. An already loaded library stays loaded.
    `);
 
@@ -962,6 +966,9 @@
             );
          }
 
+         const sharedTier = call(() => (
+            typeof hidesDbStatsFreeStorage === 'function' && hidesDbStatsFreeStorage(parent)
+         )).value === true;
          if (typeof adminFacade.collStats !== 'function') {
             console.log('skip  this mdblib has for() and no collStats()');
          } else {
@@ -975,12 +982,22 @@
             const collNames = collDoc && Array.isArray(collDoc.name)
                ? collDoc.name.map(String)
                : (collDoc && collDoc.name != null ? [String(collDoc.name)] : []);
-            check(
-               'for(admin).collStats(system.version) names admin.system.version',
-               !collError && !!collDoc && !collDoc.statsError
-                  && collNames.some(ns => ns === 'admin.system.version'),
-               collError || (collDoc && collDoc.statsError) || collNames.join(',') || 'no document'
-            );
+            const named = collNames.some(ns => ns === 'admin.system.version');
+            const denial = collDoc && collDoc.statsError ? collDoc.statsError : collError;
+            const serverDenied = /AtlasError|Unauthorized|not authorized|unauthorized/i.test(String(denial || ''));
+            if (sharedTier && serverDenied && !named) {
+               check(
+                  'for(admin).collStats(system.version) returns the server denial',
+                  !!(collDoc || collError),
+                  denial
+               );
+            } else {
+               check(
+                  'for(admin).collStats(system.version) names admin.system.version',
+                  !collError && !!collDoc && !collDoc.statsError && named,
+                  collError || (collDoc && collDoc.statsError) || collNames.join(',') || 'no document'
+               );
+            }
          }
 
          const hasCatalog = typeof parentFacade.databases === 'function'
@@ -996,11 +1013,20 @@
             const dbAdmin = call(() => adminFacade.databases());
             const parentList = dbParent.ok && Array.isArray(dbParent.value) ? dbParent.value.slice().sort() : null;
             const adminList = dbAdmin.ok && Array.isArray(dbAdmin.value) ? dbAdmin.value.slice().sort() : null;
-            check(
-               'for(admin).databases() includes admin',
-               !!(adminList && adminList.indexOf('admin') !== -1),
-               dbAdmin.ok ? (adminList ? adminList.join(',') : 'not a list') : dbAdmin.error
-            );
+            const dbDetail = dbAdmin.ok ? (adminList ? adminList.join(',') : 'not a list') : dbAdmin.error;
+            if (sharedTier) {
+               check(
+                  'for(admin).databases() omits admin, config, and local',
+                  !!(adminList && ['admin', 'config', 'local'].every(name => adminList.indexOf(name) === -1)),
+                  dbDetail
+               );
+            } else {
+               check(
+                  'for(admin).databases() includes admin',
+                  !!(adminList && adminList.indexOf('admin') !== -1),
+                  dbDetail
+               );
+            }
             check(
                'parent and admin databases() match on the shell client',
                !!(parentList && adminList && parentList.join('\n') === adminList.join('\n')),
@@ -1044,22 +1070,25 @@
             } catch (e) {
                adminColError = scrub(e && (e.errmsg || e.message) || e);
             }
-            check(
-               'for(admin).collections() includes system.version',
-               !adminColError && !!adminCols && adminCols.indexOf('system.version') !== -1,
-               adminColError || (adminCols ? adminCols.join(',') : 'no list')
-            );
+            const adminHasNames = !!(adminCols && adminCols.length);
+            const parentHasNames = !!(parentCols && parentCols.length);
+            const listsReadable = !parentColError && !adminColError && !!parentCols && !!adminCols;
+            if (!sharedTier) {
+               check(
+                  'for(admin).collections() includes system.version',
+                  listsReadable && adminCols.indexOf('system.version') !== -1,
+                  adminColError || (adminCols ? adminCols.join(',') : 'no list')
+               );
+            }
             if (parent.getName() === 'admin') {
                check(
                   'shell database is admin and both collection lists match',
-                  !parentColError && !adminColError && !!parentCols && !!adminCols
-                     && parentCols.join('\n') === adminCols.join('\n')
+                  listsReadable && parentCols.join('\n') === adminCols.join('\n')
                );
-            } else {
+            } else if (!(listsReadable && !parentHasNames && !adminHasNames)) {
                check(
                   'parent and admin collection lists differ',
-                  !parentColError && !adminColError && !!parentCols && !!adminCols
-                     && parentCols.join('\n') !== adminCols.join('\n'),
+                  listsReadable && parentCols.join('\n') !== adminCols.join('\n'),
                   `${parentCols && parentCols.length} / ${adminCols && adminCols.length}`
                );
             }
@@ -1078,7 +1107,7 @@
                'fetchCollectionInfos() inside const db = admin still lists the shell database',
                !trappedColError && !!trappedCols && !!parentCols
                   && trappedCols.join('\n') === parentCols.join('\n')
-                  && (parent.getName() === 'admin' || !adminCols
+                  && (parent.getName() === 'admin' || !adminHasNames
                      || trappedCols.join('\n') !== adminCols.join('\n')),
                trappedColError || (trappedCols ? String(trappedCols.length) : 'no list')
             );
