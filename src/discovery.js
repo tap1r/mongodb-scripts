@@ -2,7 +2,7 @@
 (async() => {
    /*
     *  Name: "discovery.js"
-    *  Version: "0.4.0"
+    *  Version: "0.5.0"
     *  Description: "Topology discovery and a named per-member command"
     *  Disclaimer: "https://raw.githubusercontent.com/tap1r/mongodb-scripts/master/DISCLAIMER.md"
     *  Authors: ["tap1r <luke.prochazka@gmail.com>"]
@@ -12,8 +12,9 @@
     *  Legacy archive line: v0.2.1 is the snapshot for this script. mongosh-only
     *  (async IIFE, named capture groups; incompatible with legacy mongo). Still
     *  the demarked version for the whole-tree freeze. Further feature work
-    *  (for(db), script commands, standalone/LB/arbiters, pool/jitter/cancel)
-    *  targets mongosh; see ROADMAP.md → Legacy mongo shell retirement.
+    *  (script commands, arbiters, pool/jitter/cancel, primary or
+    *  secondaries only) targets mongosh; see ROADMAP.md → Legacy mongo
+    *  shell retirement.
     *
     *  Notes:
     *  - mongosh only. Do not top-level-await this IIFE.
@@ -22,6 +23,15 @@
     *  - only supports driver URI parameters, some driver options may not be supported
     *  - WARNING: debugging may leak credentials
     *
+    *  0.5.0 classifies standalone and loadBalanced. A standalone is a
+    *  successful hello with no setName: one direct member, hello().me,
+    *  or the parent URI host when me is absent. A failed hello stays on
+    *  the replica-set path.
+    *  A load-balanced service is URI loadBalanced=true or a hello serviceId.
+    *  That type runs on the current connection. directConnection stays off
+    *  that path. Replica-set and sharded walks stay serial and direct.
+    *  Arbiters stay skipped. listShards entries with no state stay in
+    *  the walk. An explicit state other than 1 stays out.
     *  0.4.0 loads mdblib.js. A function command is fn(db, session).
     *  session is mdblib.for(db): hello, name, and snapshot for the pinned
     *  member. Named stubs stay fn(db). The hello warning uses
@@ -49,8 +59,6 @@
     *  - load() of a real script such as autoCompact.js. mdblib.for(handle)
     *    covers hello, name, and snapshot. A loaded script that reads free
     *    db still runs under the global swap.
-    *  - Add standalone host discovery
-    *  - Add LoadBalanced topology type
     *  - Add support for arbiters as targets
     *  - Execute shards in parallel, serial per shard
     *  - Execute tasks in a limited pool
@@ -199,8 +207,12 @@
          return [];
       }
 
+      /*
+       *  A listed shard is in the walk. MongoDB 9 listShards omits state.
+       *  An explicit state other than 1 stays out.
+       */
       return shards.filter(({ state } = {}) =>
-            state === 1
+            state == null || Number(state) === 1
          ).map(({ _id, host } = {}) => (
             { "name": _id, "host": host }
          ));
@@ -360,22 +372,42 @@
       return db.hello().msg === 'isdbgrid';
    }
 
+   function parentHello() {
+      /*
+       *  One hello for classification. A failure is an empty document so
+       *  the URI check can still decide load-balanced.
+       */
+      try {
+         const doc = (typeof db.hello === 'function') ? db.hello() : db.adminCommand({ "hello": 1 });
+         return (doc && typeof doc === 'object') ? doc : {};
+      } catch (_) {
+         return {};
+      }
+   }
+
    function isLoadBalanced() {
       /*
-       *  is load balanced topology (Flex cluster?)
+       *  One service endpoint. The parent URI says loadBalanced, or hello
+       *  carries a serviceId. There is no member list to walk.
        */
-      console.log('[TODO] isLoadBalanced() method is not implemented yet');
-
-      return false;
+      try {
+         const flag = decomposeParentUri().searchParams.get('loadBalanced');
+         if (typeof flag === 'string' && flag.toLowerCase() === 'true') return true;
+      } catch (_) { /* hello below */ }
+      return parentHello().serviceId != null;
    }
 
    function isStandalone() {
       /*
-       *  is standalone topology
+       *  A mongod with no replica set name. Mongos and a load-balanced
+       *  service are not standalones.
        */
-      console.log('[TODO] isStandalone() method is not implemented yet');
-
-      return false;
+      if (isLoadBalanced()) return false;
+      const doc = parentHello();
+      if (!doc || (doc.ok !== 1 && doc.ok !== true)) return false;
+      if (doc.msg === 'isdbgrid') return false;
+      const name = doc.setName;
+      return name == null || name === '';
    }
 
    function decomposeParentUri(rawUri = db.getMongo().getURI()) {
@@ -416,6 +448,7 @@
       return {
          "isSrv": isSrv,
          "parentHost": url.hostname || '',
+         "firstHost": firstHost,
          "username": url.username || '',
          "password": url.password || '',
          "pathname": url.pathname && url.pathname.length ? url.pathname : '/',
@@ -508,13 +541,60 @@
       });
    }
 
+   function ensureHostPort(host) {
+      /*
+       *  Direct pins use host:port. A bare hostname gets 27017.
+       *  Bracketed IPv6 keeps the port it already has.
+       */
+      const s = String(host || '').trim();
+      if (!s) return '';
+      if (s.charAt(0) === '[') return (s.indexOf(']:') > 1) ? s : '';
+      const colon = s.lastIndexOf(':');
+      if (colon > 0 && colon === s.indexOf(':') && (/^\d+$/).test(s.slice(colon + 1))) return s;
+      if (s.indexOf(':') === -1) return `${s}:27017`;
+      return s;
+   }
+
+   function discoverConnectedMember(errors, kind) {
+      /*
+       *  Standalone and load-balanced have one endpoint. Prefer hello().me.
+       *  Otherwise use the parent URI host. Do not log the URI.
+       */
+      const doc = parentHello();
+      let host = (doc.me != null) ? String(doc.me).trim() : '';
+      if (!host) {
+         try {
+            host = ensureHostPort(decomposeParentUri().firstHost);
+         } catch (e) {
+            errors.push({
+               "step": "discoverConnectedMember",
+               "message": errorText(e)
+            });
+         }
+      }
+      if (!host) host = 'unknown';
+      const loadBalanced = kind === 'loadBalanced';
+      return [{
+         "name": loadBalanced ? 'loadBalanced' : 'mongod',
+         "host": host,
+         "role": loadBalanced ? 'LOAD_BALANCED' : 'STANDALONE'
+      }];
+   }
+
    function discoverTopology() {
       /*
        *  discover topology type
+       *  load-balanced wins over mongos: that client has no shard seed list
+       *  it can pin with directConnection.
        */
-      const sharded = isSharded();
+      const loadBalanced = isLoadBalanced();
+      const sharded = loadBalanced ? false : isSharded();
+      const standalone = (!loadBalanced && !sharded && isStandalone());
       const topology = {
-         "type": sharded ? 'sharded' : 'replSet',
+         "type": loadBalanced ? 'loadBalanced'
+            : sharded ? 'sharded'
+               : standalone ? 'standalone'
+                  : 'replSet',
          "mongos": [],
          "csrs": [],
          "shards": [],
@@ -523,12 +603,16 @@
          "members": [],
          "errors": []
       };
-      if (sharded) {
+      if (loadBalanced) {
+         topology.members = discoverConnectedMember(topology.errors, 'loadBalanced');
+      } else if (sharded) {
          topology.mongos = discoverMongos(topology.errors);
          topology.csrs = discoverCSRSshard(topology.errors);
          topology.shards = discoverShards(topology.errors);
          topology.csrsHosts = discoverShardedHosts(topology.csrs, topology.errors);
          topology.members = discoverShardedHosts(topology.shards, topology.errors);
+      } else if (standalone) {
+         topology.members = discoverConnectedMember(topology.errors, 'standalone');
       } else {
          topology.replSetName = discoverRSName(topology.errors);
          topology.members = discoverRSMembers(topology.errors);
@@ -902,42 +986,65 @@
       return payload.ok === 0 || payload.ok === false;
    }
 
+   function finishMember(member, spec, payload, warnings) {
+      if (spec.kind === 'script') {
+         if (!payload || typeof payload !== 'object') {
+            return memberResult(member, false, null, warnings, 'memberHello.js returned no result');
+         }
+         const contractWarnings = Array.isArray(payload.warnings) ? payload.warnings : [];
+         return memberResult(member, true, payload, warnings.concat(contractWarnings), null);
+      }
+      if (payload == null) {
+         return memberResult(member, false, null, warnings, `${spec.name} returned no result`);
+      }
+      if (commandRejected(payload)) {
+         const message = payload.errmsg || payload.message || `${spec.name} returned ok: 0`;
+         return memberResult(member, false, payload, warnings, String(message));
+      }
+      return memberResult(member, true, payload, warnings, null);
+   }
+
+   async function runMemberCommand(member, spec, scriptPath, warnings) {
+      /*
+       *  Runs on the current db. withDirectMember pins that db first.
+       *  A load-balanced service calls this on the shell connection.
+       */
+      const session = memberSession();
+      try {
+         const helloDoc = session ? await settle(session.hello(true)) : await readHello();
+         noteHello(member, helloDoc, warnings);
+      } catch (e) {
+         warnings.push({ "code": 'hello', "message": errorText(e) });
+      }
+      if (spec.kind === 'script') {
+         clearMemberHello();
+         const loaded = await load(scriptPath);
+         const identity = readMemberHello(loaded);
+         clearMemberHello();
+         return identity;
+      }
+      if (spec.kind === 'user') return await spec.fn(db, session);
+      return await spec.fn(db);
+   }
+
+   async function profileHere(member, spec, scriptPath) {
+      const warnings = [];
+      try {
+         const payload = await runMemberCommand(member, spec, scriptPath, warnings);
+         return finishMember(member, spec, payload, warnings);
+      } catch (e) {
+         return memberResult(member, false, null, warnings, errorText(e));
+      }
+   }
+
    async function profileMember(member, spec, scriptPath) {
       const warnings = [];
       try {
-         const payload = await withDirectMember(member.host, async () => {
-            const session = memberSession();
-            try {
-               const helloDoc = session ? await settle(session.hello(true)) : await readHello();
-               noteHello(member, helloDoc, warnings);
-            } catch (e) {
-               warnings.push({ "code": 'hello', "message": errorText(e) });
-            }
-            if (spec.kind === 'script') {
-               clearMemberHello();
-               const loaded = await load(scriptPath);
-               const identity = readMemberHello(loaded);
-               clearMemberHello();
-               return identity;
-            }
-            if (spec.kind === 'user') return await spec.fn(db, session);
-            return await spec.fn(db);
-         });
-         if (spec.kind === 'script') {
-            if (!payload || typeof payload !== 'object') {
-               return memberResult(member, false, null, warnings, 'memberHello.js returned no result');
-            }
-            const contractWarnings = Array.isArray(payload.warnings) ? payload.warnings : [];
-            return memberResult(member, true, payload, warnings.concat(contractWarnings), null);
-         }
-         if (payload == null) {
-            return memberResult(member, false, null, warnings, `${spec.name} returned no result`);
-         }
-         if (commandRejected(payload)) {
-            const message = payload.errmsg || payload.message || `${spec.name} returned ok: 0`;
-            return memberResult(member, false, payload, warnings, String(message));
-         }
-         return memberResult(member, true, payload, warnings, null);
+         const payload = await withDirectMember(
+            member.host,
+            () => runMemberCommand(member, spec, scriptPath, warnings)
+         );
+         return finishMember(member, spec, payload, warnings);
       } catch (e) {
          return memberResult(member, false, null, warnings, errorText(e));
       }
@@ -969,8 +1076,9 @@
    async function main() {
       /*
        *  Discover the topology, then run the named command on each data
-       *  member. Serial, direct, secondaries first. mongos and CSRS are
-       *  not targets. Standalone and load-balanced types stay TBA.
+       *  member. Serial, direct, secondaries first. A standalone is one
+       *  direct member. A load-balanced service runs on this connection.
+       *  mongos and CSRS are not targets.
        *  An unknown command throws before any connection.
        */
       const spec = commandSpec();
@@ -978,8 +1086,12 @@
       const topology = discoverTopology();
       const members = await orderDataMembers(topology.members);
       const results = { "members": [] };
+      const here = topology.type === 'loadBalanced';
       for (let i = 0; i < members.length; i++) {
-         results.members.push(await profileMember(members[i], spec, scriptPath));
+         const row = here
+            ? await profileHere(members[i], spec, scriptPath)
+            : await profileMember(members[i], spec, scriptPath);
+         results.members.push(row);
       }
       return { "command": spec.name, topology, results };
    }
