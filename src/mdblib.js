@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 /*
  *  Name: "mdblib.js"
- *  Version: "2.0.0"
+ *  Version: "2.1.0"
  *  Description: mongosh shell helper library
  *  Disclaimer: https://raw.githubusercontent.com/tap1r/mongodb-scripts/master/DISCLAIMER.md
  *  Authors: ["tap1r <luke.prochazka@gmail.com>"]
@@ -12,9 +12,12 @@
  *  This file is mongosh-only. TopologySnapshot.fromSession() lists cluster
  *  identity; materializeNodes({ depth }) gathers remotes via child Mongo()
  *  (no load of discovery.js). resolveOptions overlays JSONC then --eval.
- *  2.0.0: mdblib.for(handle) binds hello, name, and snapshot. Free hello()
- *  and sessionSnapshot() stay the shell session. The snapshot is a WeakMap
- *  keyed by getMongo(). Tag mdblib-1.6.0 is the last one-slot library.
+ *  2.1.0: for(handle) also binds identity and scope. identity describes the
+ *  handle. scope is dbStats on that database and is not stored on the
+ *  snapshot. Both use shell commands. 2.0.0 binds hello, name, and snapshot.
+ *  Free hello() and sessionSnapshot() stay the shell session. The snapshot
+ *  is a WeakMap keyed by getMongo(). Tag mdblib-1.6.0 is the last one-slot
+ *  library.
  *  Overlapping topology fan-out is TABLED.
  *  renderTable paints a sectioned two-column box. tableStyle is the
  *  fuzzer HUD look. JSON takes no stylesheet.
@@ -23,7 +26,7 @@
 if (typeof __lib === 'undefined') (
    __lib = {
       "name": "mdblib.js",
-      "version": "2.0.0"
+      "version": "2.1.0"
    });
 
 /*  Notes:
@@ -2496,20 +2499,82 @@ function sessionSnapshot(handle) {
    return snap;
 }
 
+function identityOn(handle) {
+   /*
+    *  Who this Database is. hello stays on this handle's Mongo client.
+    *  sameMongoAsParent compares that client to the shell db. A sibling
+    *  database shares the client. A direct member does not. Shell hello,
+    *  not the driver command() promise.
+    */
+   const target = databaseOf(handle);
+   let helloDoc = {};
+   let error = null;
+   try {
+      helloDoc = helloOn(target) || {};
+   } catch (e) {
+      error = (e && (e.errmsg || e.message)) || String(e);
+      helloDoc = {};
+   }
+   let sameMongoAsParent = false;
+   try {
+      sameMongoAsParent = target.getMongo() === db.getMongo();
+   } catch (_) {
+      sameMongoAsParent = false;
+   }
+   const identity = {
+      "dbName": target.getName(),
+      "me": helloDoc.me == null ? null : helloDoc.me,
+      "msg": helloDoc.msg == null ? null : helloDoc.msg,
+      "writable": helloDoc.isWritablePrimary === true || helloDoc.ismaster === true,
+      "secondary": helloDoc.secondary === true,
+      "sameMongoAsParent": sameMongoAsParent
+   };
+   if (error) identity.error = error;
+   return identity;
+}
+
+function scopeOn(handle) {
+   /*
+    *  dbStats for this Database only. Not stored on the Mongo snapshot.
+    *  scale 1. $stats() remains the shell helper and the full document.
+    */
+   const target = databaseOf(handle);
+   const dbName = target.getName();
+   try {
+      const stats = target.stats(1) || {};
+      return {
+         "dbName": dbName,
+         "collections": stats.collections,
+         "objects": stats.objects
+      };
+   } catch (e) {
+      return {
+         "dbName": dbName,
+         "error": (e && (e.errmsg || e.message)) || String(e)
+      };
+   }
+}
+
 mdblib = {
    for(handle) {
       /*
-       *  Bound facade. hello, name, and snapshot close over this Database.
+       *  Bound facade. The methods close over this Database.
        *  Does not assign the global db, open a client, or set read preference.
-       *  Shell adminCommand stays synchronous.
+       *  Shell commands stay synchronous. identity and scope are not cached
+       *  as a second snapshot. scope is not stored on the Mongo client.
        */
       const target = databaseOf(handle);
       return {
          "db": target,
          "hello": (refresh) => helloOn(target, refresh),
          "name": () => target.getName(),
-         "snapshot": () => sessionSnapshot(target)
+         "identity": () => identityOn(target),
+         "snapshot": () => sessionSnapshot(target),
+         "scope": () => scopeOn(target)
       };
+   },
+   identity(handle) {
+      return identityOn(handle);
    }
 };
 

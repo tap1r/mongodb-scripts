@@ -2,33 +2,39 @@
 (async() => {
    /*
     *  Name: "ctxDemo.js"
-    *  Version: "0.2.2"
+    *  Version: "0.2.3"
     *  Description: "demonstrates db injection after load() — lexical scope vs mdblib.for(db)"
     *  Disclaimer: "https://raw.githubusercontent.com/tap1r/mongodb-scripts/master/DISCLAIMER.md"
     *  Authors: ["tap1r <luke.prochazka@gmail.com>"]
     *  Roadmap: "https://raw.githubusercontent.com/tap1r/mongodb-scripts/master/ROADMAP.md" (required context)
     *
     *  Legacy archive line: v0.1.0 in legacy/mongo-shell is the frozen sketch
-    *  (it still falls back to isMaster). This live file is v0.2.2 on the
+    *  (it still falls back to isMaster). This live file is v0.2.3 on the
     *  mongosh line. See ROADMAP.md → ctxDemo.js.
     *
     *  Notes:
     *  - mongosh only
-    *  - does not load mdblib.js; a tiny stand-in library is defined in this file
+    *  - sections 0–7 use a stand-in library defined in this file
+    *  - section 8 loads mdblib.js when for() is not already loaded, from
+    *    $MDBLIB, ~/.mongodb, or the working directory. It prints pass or fail
+    *    for name, identity, the lexical trap, a shared snapshot, and scope
+    *    on the shell client. It does not throw. A missing file skips it.
+    *    An already loaded library is left in place
     *  - hello() only. No isMaster fallback (SERVER-49989; replies differ)
     *  - sibling getSiblingDB() handles share one Mongo client
     *  - a targeted context is a directConnection client to one hello.hosts
     *    member (primary and the other members). connect(parent URI) is not
     *    that: server selection can land on the same member again
-    *  - identity(), hello(), snapshot(), and scope() await the driver
-    *    client's command(). Shell hello(), runCommand(), and stats() return
-    *    on the current turn, so Promise.all of those does not overlap.
-    *    snapshot() stores the in-flight hello promise on the Mongo client.
-    *    Section 6 still awaits, but it stores the resolved hello in one let
+    *  - in sections 0–7, identity(), hello(), snapshot(), and scope() await
+    *    the driver client's command(). Shell hello(), runCommand(), and
+    *    stats() return on the current turn, so Promise.all of those does
+    *    not overlap. snapshot() stores the in-flight hello promise on the
+    *    Mongo client. Section 6 still awaits, but it stores the resolved
+    *    hello in one let. Section 8 calls the real shell helpers
     *  - never prints a URI
-    *  - walkthrough, not a smoke test. Each section prints the use case,
-    *    the restriction, and the values to read. It does not assert.
-    *    A pass/fail check waits until mdblib.for() exists and can be loaded
+    *  - sections 0–7 are the walkthrough. Each prints the use case, the
+    *    restriction, and the values to read. Section 8 is the pass/fail
+    *    check of the loaded library
     *
     *  Usage:
     *    mongosh [connection options] [--quiet] [-f|--file] </path/to/>ctxDemo.js
@@ -313,9 +319,9 @@
    const configDb = db.getSiblingDB('config');
 
    explain(`
-   Walkthrough of a stand-in library. This file does not load mdblib.js and it does not pass or fail.
-   Each section prints the use case, the restriction, and the values to read.
-   A smoke test waits until mdblib.for() exists and these calls can be made against the real helpers.
+   Sections 0–7 walk a stand-in library. They do not load mdblib.js.
+   Each of those sections prints the use case, the restriction, and the values to read.
+   Section 8 loads the real mdblib.js and prints pass or fail for the shell client.
    `);
 
    /*
@@ -653,6 +659,222 @@
       db = savedDb;
       closeChildren();
    }
+
+   /*
+    *  Use case 8 — the real library on the shell client.
+    *  The local const mdblib above stays the stand-in. load() assigns the
+    *  shell global, so the checks read globalThis.mdblib. parent and admin
+    *  exist when the replica-set walk is skipped. The shell db is the one
+    *  restored above. A failed check is a printed line. This section does
+    *  not throw, and it does not reload a library that already has for().
+    */
+   banner('8. Real mdblib on the shell client');
+   explain(`
+   Use case: load mdblib.js and check name, identity, the lexical trap, a
+   shared snapshot, and scope on the shell client. parent and admin are
+   siblings. Read pass or fail on each line.
+   Restriction: shell hello() and stats() stay synchronous, so this section
+   does not repeat section 5. Section 5's overlap stays on the stand-in.
+   A missing file skips the checks. An already loaded library stays loaded.
+   `);
+
+   let realFails = 0;
+   function check(label, ok, detail) {
+      if (!ok) realFails++;
+      const tail = detail == null || detail === '' ? '' : ` — ${detail}`;
+      console.log(`${ok ? 'pass' : 'fail'}  ${label}${tail}`);
+   }
+   function call(fn) {
+      try {
+         return { "ok": true, "value": fn() };
+      } catch (e) {
+         return { "ok": false, "error": scrub(e && (e.errmsg || e.message) || e) };
+      }
+   }
+
+   let real = globalThis.mdblib;
+   const alreadyLoaded = !!(real && typeof real.for === 'function');
+   if (!alreadyLoaded) {
+      let file = null;
+      try {
+         const dirs = [process.env.MDBLIB, `${process.env.HOME}/.mongodb`, '.'];
+         const dir = dirs.find(path => path && fs.existsSync(`${path}/mdblib.js`));
+         if (dir) file = `${dir}/mdblib.js`;
+      } catch (_) {
+         file = null;
+      }
+      if (!file) {
+         console.log('skip  mdblib.js was not on $MDBLIB, ~/.mongodb, or the working directory');
+         real = null;
+      } else {
+         try {
+            load(file);
+            real = globalThis.mdblib;
+         } catch (e) {
+            console.log(`skip  load of mdblib.js failed: ${scrub(e && (e.errmsg || e.message) || e)}`);
+            real = null;
+         }
+      }
+   }
+
+   if (real && typeof real.for === 'function') {
+      let parentFacade = null;
+      let adminFacade = null;
+      const made = call(() => {
+         parentFacade = real.for(parent);
+         adminFacade = real.for(admin);
+      });
+      if (!made.ok) {
+         check('mdblib.for(handle)', false, made.error);
+      } else {
+         const parentName = call(() => parentFacade.name());
+         const adminName = call(() => adminFacade.name());
+         check(
+            'for(parent).name() is the shell database',
+            parentName.ok && parentName.value === parent.getName(),
+            parentName.ok ? parentName.value : parentName.error
+         );
+         check(
+            'for(admin).name() is admin',
+            adminName.ok && adminName.value === 'admin',
+            adminName.ok ? adminName.value : adminName.error
+         );
+
+         const hasIdentity = typeof real.identity === 'function'
+            && typeof parentFacade.identity === 'function'
+            && typeof adminFacade.identity === 'function';
+         if (!hasIdentity) {
+            console.log('skip  this mdblib has for() and no identity()');
+         } else {
+            const freeParent = call(() => real.identity(parent));
+            const freeAdmin = call(() => real.identity(admin));
+            const freeShell = call(() => real.identity());
+            const boundAdmin = call(() => adminFacade.identity());
+            check(
+               'identity(parent).dbName is the shell database',
+               freeParent.ok && freeParent.value && freeParent.value.dbName === parent.getName(),
+               freeParent.ok ? (freeParent.value && freeParent.value.dbName) : freeParent.error
+            );
+            check(
+               'identity(admin).dbName is admin',
+               freeAdmin.ok && freeAdmin.value && freeAdmin.value.dbName === 'admin',
+               freeAdmin.ok ? (freeAdmin.value && freeAdmin.value.dbName) : freeAdmin.error
+            );
+            check(
+               'identity() with no handle names the shell database',
+               freeShell.ok && freeShell.value && freeShell.value.dbName === parent.getName(),
+               freeShell.ok ? (freeShell.value && freeShell.value.dbName) : freeShell.error
+            );
+            let trapped = null;
+            (function shadow() {
+               const db = admin;
+               void db;
+               trapped = call(() => globalThis.mdblib.identity());
+            })();
+            const trapName = trapped && trapped.ok && trapped.value ? trapped.value.dbName : null;
+            check(
+               'identity() inside const db = admin still names the shell database',
+               !!(trapped && trapped.ok && trapName === parent.getName()
+                  && (parent.getName() === 'admin' || trapName !== 'admin')),
+               trapped && trapped.ok ? trapName : (trapped && trapped.error)
+            );
+            check(
+               'for(admin).identity().sameMongoAsParent',
+               boundAdmin.ok && boundAdmin.value && boundAdmin.value.sameMongoAsParent === true,
+               boundAdmin.ok ? String(boundAdmin.value && boundAdmin.value.sameMongoAsParent) : boundAdmin.error
+            );
+            const helloErr = [freeParent, freeAdmin, boundAdmin]
+               .map(row => row && row.ok && row.value && row.value.error)
+               .filter(Boolean);
+            if (helloErr.length) {
+               check('identity hello', false, helloErr.join('; '));
+            } else if (freeParent.ok && freeAdmin.ok && freeParent.value && freeAdmin.value) {
+               check(
+                  'parent and admin identity me match',
+                  freeParent.value.me === freeAdmin.value.me,
+                  String(freeParent.value.me)
+               );
+            }
+         }
+
+         if (typeof parentFacade.scope !== 'function' || typeof adminFacade.scope !== 'function') {
+            console.log('skip  this mdblib has for() and no scope()');
+         } else {
+            const scopeParent = call(() => parentFacade.scope());
+            const scopeAdmin = call(() => adminFacade.scope());
+            if (!scopeParent.ok || !scopeAdmin.ok) {
+               check('scope()', false, [scopeParent.error, scopeAdmin.error].filter(Boolean).join('; '));
+            } else if (scopeParent.value && scopeParent.value.error && scopeAdmin.value && scopeAdmin.value.error) {
+               check('scope()', false, `parent ${scopeParent.value.error}; admin ${scopeAdmin.value.error}`);
+            } else {
+               const parentScope = scopeParent.value || {};
+               const adminScope = scopeAdmin.value || {};
+               check(
+                  'for(parent).scope().dbName is the shell database',
+                  parentScope.dbName === parent.getName() && !parentScope.error,
+                  parentScope.error || parentScope.dbName
+               );
+               check(
+                  'for(admin).scope().dbName is admin',
+                  adminScope.dbName === 'admin' && !adminScope.error,
+                  adminScope.error || adminScope.dbName
+               );
+               check(
+                  'for(parent).scope() read a collection count',
+                  !parentScope.error && typeof parentScope.collections === 'number',
+                  parentScope.error || String(parentScope.collections)
+               );
+               if (parent.getName() === 'admin') {
+                  check(
+                     'shell database is admin and both scopes name admin',
+                     parentScope.dbName === 'admin' && adminScope.dbName === 'admin'
+                  );
+               } else {
+                  check(
+                     'scope dbNames differ',
+                     parentScope.dbName !== adminScope.dbName,
+                     `${parentScope.dbName} / ${adminScope.dbName}`
+                  );
+               }
+            }
+         }
+
+         if (typeof parentFacade.snapshot !== 'function' || typeof adminFacade.snapshot !== 'function') {
+            console.log('skip  this mdblib has for() and no snapshot()');
+         } else {
+            const snapParent = call(() => parentFacade.snapshot());
+            const snapAdmin = call(() => adminFacade.snapshot());
+            if (!snapParent.ok || !snapAdmin.ok) {
+               check('shared snapshot', false, [snapParent.error, snapAdmin.error].filter(Boolean).join('; '));
+            } else {
+               const left = snapParent.value || {};
+               const right = snapAdmin.value || {};
+               const meLeft = left.helloDoc ? left.helloDoc.me : null;
+               const meRight = right.helloDoc ? right.helloDoc.me : null;
+               const hostLeft = left.hostname || null;
+               const hostRight = right.hostname || null;
+               const helloOk = !!(left.helloDoc && Object.keys(left.helloDoc).length) || !!hostLeft;
+               const shared = helloOk && meLeft === meRight
+                  && (hostLeft == null || hostRight == null || hostLeft === hostRight);
+               check(
+                  'parent and admin snapshots share the client hello',
+                  shared,
+                  helloOk ? `me ${meLeft}` : 'hello did not return a document'
+               );
+               check(
+                  'snapshot does not store scope counts',
+                  left.collections == null && left.objects == null
+                     && right.collections == null && right.objects == null
+               );
+            }
+         }
+      }
+      console.log(`\n${realFails} ${realFails === 1 ? 'fail' : 'fails'}`);
+   } else if (real) {
+      console.log('skip  loaded mdblib has no for()');
+   }
+
+   console.log('Real shell hello() is synchronous. Section 5 overlap stays on the stand-in.');
 
    banner('done');
 })();
