@@ -2,7 +2,7 @@
 (async() => {
    /*
     *  Name: "discovery.js"
-    *  Version: "0.3.3"
+    *  Version: "0.4.0"
     *  Description: "Topology discovery and a named per-member command"
     *  Disclaimer: "https://raw.githubusercontent.com/tap1r/mongodb-scripts/master/DISCLAIMER.md"
     *  Authors: ["tap1r <luke.prochazka@gmail.com>"]
@@ -22,6 +22,12 @@
     *  - only supports driver URI parameters, some driver options may not be supported
     *  - WARNING: debugging may leak credentials
     *
+    *  0.4.0 loads mdblib.js. A function command is fn(db, session).
+    *  session is mdblib.for(db): hello, name, and snapshot for the pinned
+    *  member. Named stubs stay fn(db). The hello warning uses
+    *  session.hello(true) and stores that hello on the member's slot.
+    *  A script that reads free db still runs under the global swap.
+    *  load() of autoCompact.js stays TBA.
     *  0.3.3 accepts a function as `command`. Discovery calls it with the
     *  pinned db, one member at a time. Use that argument. A named function
     *  is reported under its name. An anonymous function is reported as
@@ -62,6 +68,18 @@
    // Example: mongosh --host "replset/localhost" --eval 'var command = "whatsmyuri"' discovery.js
 
    // Example: mongosh --host "replset/localhost" --eval 'var command = function ping(db) { return db.adminCommand({ ping: 1 }); }' discovery.js
+
+   // Example: mongosh --host "replset/localhost" --eval 'var command = function member(db, session) { return session.snapshot(); }' discovery.js
+
+   if (typeof __lib === 'undefined') {
+      /*
+       *  Load mdblib.js so the walk can call mdblib.for(db).
+       */
+      let __lib = { "name": "mdblib.js", "paths": null, "path": null };
+      __lib.paths = [process.env.MDBLIB, `${process.env.HOME}/.mongodb`, '.'];
+      __lib.path = `${__lib.paths.find(path => fs.existsSync(`${path}/${__lib.name}`))}/${__lib.name}`;
+      load(__lib.path);
+   }
 
    // command names: memberHello (default), whatsmyuri, autoCompact, compact,
    // dbList, appendOplogNote, shardingState, memberCmd, mongosCmd, shardCmd,
@@ -641,6 +659,17 @@
       return value;
    }
 
+   function memberSession() {
+      /*
+       *  Facade for the pinned db. hello, name, and snapshot use that
+       *  Database. Null when this shell has no mdblib.for.
+       */
+      if (typeof mdblib !== 'undefined' && mdblib && typeof mdblib.for === 'function') {
+         return mdblib.for(db);
+      }
+      return null;
+   }
+
    function clearSessionSnapshot() {
       /*
        *  Drop the snapshot for the current db's Mongo client.
@@ -821,12 +850,14 @@
    function commandSpec() {
       /*
        *  A string selects a stub. A function is the command. The default
-       *  string is memberHello. The function is called with the pinned db.
+       *  string is memberHello. A function is called as fn(db, session).
+       *  A named stub is called as fn(db). Its second parameter stays
+       *  command options, which this walk does not pass.
        */
       const value = readCommand();
       if (typeof value === 'function') {
          const label = typeof value.name === 'string' ? value.name.trim() : '';
-         return { "kind": 'fn', "name": label || 'function', "fn": value };
+         return { "kind": 'user', "name": label || 'function', "fn": value };
       }
       if (value != null && typeof value !== 'string') {
          throw new Error('discovery.js: command must be a name or a function');
@@ -875,8 +906,10 @@
       const warnings = [];
       try {
          const payload = await withDirectMember(member.host, async () => {
+            const session = memberSession();
             try {
-               noteHello(member, await readHello(), warnings);
+               const helloDoc = session ? await settle(session.hello(true)) : await readHello();
+               noteHello(member, helloDoc, warnings);
             } catch (e) {
                warnings.push({ "code": 'hello', "message": errorText(e) });
             }
@@ -887,6 +920,7 @@
                clearMemberHello();
                return identity;
             }
+            if (spec.kind === 'user') return await spec.fn(db, session);
             return await spec.fn(db);
          });
          if (spec.kind === 'script') {
