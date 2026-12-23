@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 /*
  *  Name: "mdblib.js"
- *  Version: "2.10.0"
+ *  Version: "2.11.0"
  *  Description: mongosh shell helper library
  *  Disclaimer: https://raw.githubusercontent.com/tap1r/mongodb-scripts/master/DISCLAIMER.md
  *  Authors: ["tap1r <luke.prochazka@gmail.com>"]
@@ -12,7 +12,12 @@
  *  This file is mongosh-only. TopologySnapshot.fromSession() lists cluster
  *  identity; materializeNodes({ depth }) gathers remotes via child Mongo()
  *  (no load of discovery.js). resolveOptions overlays JSONC then --eval.
- *  2.10.0: for(handle) also binds pid and nonce. Each is cached on that
+ *  2.11.0: for(handle) also binds bsonMax, maxMessageSizeBytes, and
+ *  maxWriteBatchSize. They come from that client's hello and are cached
+ *  on its session slot. A missing field keeps the historic default.
+ *  The bsonMax, maxMessageSizeBytes, and maxWriteBatchSize globals stay
+ *  first-read shell values. 2.10.0: for(handle) also binds pid and nonce.
+ *  Each is cached on that
  *  client's session slot. A denied serverStatus still stores one fallback
  *  integer for that slot. The pid and nonce globals stay first-read shell
  *  values. 2.9.0: for(handle) also binds isAtlasPlatform. No type returns that
@@ -56,7 +61,7 @@
 if (typeof __lib === 'undefined') (
    __lib = {
       "name": "mdblib.js",
-      "version": "2.10.0"
+      "version": "2.11.0"
    });
 
 /*  Notes:
@@ -66,9 +71,13 @@ if (typeof __lib === 'undefined') (
  *  - bsonMax, maxMessageSizeBytes, maxWriteBatchSize, pid, and nonce are
  *    first-read globals. load() does not call hello, serverStatus, or
  *    features for them. One hello() fills the BSON limits. fuzzer reads
- *    bsonMax and maxMessageSizeBytes. for(handle).pid and for(handle).nonce
- *    read that client and cache on its session slot. A denied serverStatus
- *    stores one fallback integer on that slot.
+ *    bsonMax and maxMessageSizeBytes. for(handle).bsonMax,
+ *    for(handle).maxMessageSizeBytes, and for(handle).maxWriteBatchSize
+ *    read that client's hello and cache on its session slot. A missing
+ *    field keeps the historic default. The three globals stay first-read
+ *    shell values. for(handle).pid and for(handle).nonce read that client
+ *    and cache on its session slot. A denied serverStatus stores one
+ *    fallback integer on that slot.
  *  - Session snapshot (first read): atlas platform, fCV, and isSharded share
  *    one hello / hostInfo / serverStatus / listShards / getParameter.
  *    hello() and serverVer() are first-read on that snapshot (helloDoc,
@@ -782,21 +791,39 @@ function formatLogArgs(args, isTTY) {
  *  One hello() fills both BSON limits. pid and nonce run only if something
  *  reads them. A preset own-property (for example --eval var bsonMax) is kept.
  */
-function bsonLimits() {
-   if (bsonLimits.cached) return bsonLimits.cached;
-   const doc = hello() || {};
-   bsonLimits.cached = {
-      "bsonMax": (doc.ok && typeof doc.maxBsonObjectSize === 'number')
-         ? doc.maxBsonObjectSize
+function limitsFromHello(doc) {
+   const helloDoc = doc || {};
+   return {
+      "bsonMax": (helloDoc.ok && typeof helloDoc.maxBsonObjectSize === 'number')
+         ? helloDoc.maxBsonObjectSize
          : 16 * Math.pow(1024, 2),
-      "maxMessageSizeBytes": (doc.ok && typeof doc.maxMessageSizeBytes === 'number')
-         ? doc.maxMessageSizeBytes
+      "maxMessageSizeBytes": (helloDoc.ok && typeof helloDoc.maxMessageSizeBytes === 'number')
+         ? helloDoc.maxMessageSizeBytes
          : 48 * 1000 * 1000,
-      "maxWriteBatchSize": (typeof doc.maxWriteBatchSize === 'undefined')
+      "maxWriteBatchSize": (typeof helloDoc.maxWriteBatchSize === 'undefined')
          ? 100000
-         : doc.maxWriteBatchSize
+         : helloDoc.maxWriteBatchSize
    };
-   return bsonLimits.cached;
+}
+
+function bsonLimits(handle) {
+   /*
+    *  BSON limits from this client's hello. No argument uses the shell
+    *  client and the module cache the globals already share.
+    *  A Database argument reads that client and caches on its session slot.
+    *  for(handle).bsonMax, maxMessageSizeBytes, and maxWriteBatchSize
+    *  close over it. A missing field keeps the historic default.
+    */
+   const bound = handle && typeof handle.adminCommand === 'function';
+   if (!bound) {
+      if (bsonLimits.cached) return bsonLimits.cached;
+      bsonLimits.cached = limitsFromHello(hello());
+      return bsonLimits.cached;
+   }
+   const slot = sessionSlot(handle);
+   if (slot.bsonLimits) return slot.bsonLimits;
+   slot.bsonLimits = limitsFromHello(helloOn(handle));
+   return slot.bsonLimits;
 }
 
 function shellPid(handle) {
@@ -1487,7 +1514,8 @@ async function withChildSession(mongo, fn) {
     *  still one global and is restored with db. materializeNodes uses this.
     *  mdblib.for(handle) binds hello, name, snapshot, identity, scope,
     *  serverVer, fCV, host, hostInfo, serverCmdLineOpts, serverStatus,
-    *  isAtlasPlatform, pid, nonce, stats, collStats,
+    *  isAtlasPlatform, pid, nonce, bsonMax, maxMessageSizeBytes,
+    *  maxWriteBatchSize, stats, collStats,
     *  databases, collections, listCatalog, and catalog for this Database.
     */
    const parentDb = db;
@@ -2173,7 +2201,8 @@ function blankSession() {
       "serverVerParsed": null,
       "serverVerString": null,
       "shellPid": null,
-      "shellNonce": null
+      "shellNonce": null,
+      "bsonLimits": null
    };
 }
 
@@ -2692,7 +2721,9 @@ mdblib = {
        *  hostInfo is the full document on this client. serverCmdLineOpts is
        *  that client's command document. serverStatus runs on this client.
        *  isAtlasPlatform reads this client's snapshot slot. pid and nonce
-       *  are cached on this client's slot. stats and collStats
+       *  are cached on this client's slot. bsonMax, maxMessageSizeBytes,
+       *  and maxWriteBatchSize come from this client's hello. stats and
+       *  collStats
        *  run on this Database. databases lists that
        *  client. collections lists this Database. listCatalog and catalog
        *  run on this client.
@@ -2715,6 +2746,9 @@ mdblib = {
          "isAtlasPlatform": (type) => isAtlasPlatform(type, target),
          "pid": () => shellPid(target),
          "nonce": () => shellNonce(target),
+         "bsonMax": () => bsonLimits(target).bsonMax,
+         "maxMessageSizeBytes": () => bsonLimits(target).maxMessageSizeBytes,
+         "maxWriteBatchSize": () => bsonLimits(target).maxWriteBatchSize,
          "isSharded": () => isShardedOn(target),
          "stats": (dbName) => $stats(dbName, target),
          "collStats": (collName, owningShardCache) => $collStats(

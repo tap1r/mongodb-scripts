@@ -2,14 +2,14 @@
 (async() => {
    /*
     *  Name: "ctxDemo.js"
-    *  Version: "0.2.13"
+    *  Version: "0.2.14"
     *  Description: "demonstrates db injection after load() — lexical scope vs mdblib.for(db)"
     *  Disclaimer: "https://raw.githubusercontent.com/tap1r/mongodb-scripts/master/DISCLAIMER.md"
     *  Authors: ["tap1r <luke.prochazka@gmail.com>"]
     *  Roadmap: "https://raw.githubusercontent.com/tap1r/mongodb-scripts/master/ROADMAP.md" (required context)
     *
     *  Legacy archive line: v0.1.0 in legacy/mongo-shell is the frozen sketch
-    *  (it still falls back to isMaster). This live file is v0.2.13 on the
+    *  (it still falls back to isMaster). This live file is v0.2.14 on the
     *  mongosh line. See ROADMAP.md → ctxDemo.js.
     *
     *  Notes:
@@ -19,9 +19,10 @@
     *    $MDBLIB, ~/.mongodb, or the working directory. It prints pass or fail
     *    for name, identity, the lexical trap, a shared snapshot, scope,
     *    serverVer, fCV, host, hostInfo, serverCmdLineOpts, serverStatus,
-    *    isAtlasPlatform, pid, nonce, isSharded, stats, collStats, databases,
-    *    collections, and catalog on the shell client. On a shared tier a hidden admin
-    *    or system.version passes when the siblings agree.
+    *    isAtlasPlatform, pid, nonce, bsonMax, maxMessageSizeBytes,
+    *    maxWriteBatchSize, isSharded, stats, collStats, databases,
+    *    collections, and catalog on the shell client. On a shared tier a
+    *    hidden admin or system.version passes when the siblings agree.
     *    It does not throw. A missing file skips it. An already loaded
     *    library is left in place
     *  - hello() only. No isMaster fallback (SERVER-49989; replies differ)
@@ -676,8 +677,9 @@
    explain(`
    Use case: load mdblib.js and check name, identity, the lexical trap, a
    shared snapshot, scope, serverVer, fCV, host, hostInfo, serverCmdLineOpts,
-   serverStatus, isAtlasPlatform, pid, nonce, stats, collStats, databases,
-   collections, and catalog on the shell client.
+   serverStatus, isAtlasPlatform, pid, nonce, bsonMax, maxMessageSizeBytes,
+   maxWriteBatchSize, stats, collStats, databases, collections, and catalog
+   on the shell client.
    parent and admin are siblings. Read pass or fail on each line.
    Restriction: shell hello() and stats() stay synchronous, so this section
    does not repeat section 5. Section 5's overlap stays on the stand-in.
@@ -1065,6 +1067,54 @@
                trappedNonce && trappedNonce.ok
                   ? (trappedNonce.value === nonceParent.value ? 'match' : 'differ')
                   : (trappedNonce && trappedNonce.error)
+            );
+         }
+
+         if (typeof parentFacade.bsonMax !== 'function'
+            || typeof parentFacade.maxMessageSizeBytes !== 'function'
+            || typeof parentFacade.maxWriteBatchSize !== 'function'
+            || typeof adminFacade.bsonMax !== 'function') {
+            console.log('skip  this mdblib has for() and no BSON limits');
+         } else {
+            function limitTriple(facade) {
+               return {
+                  "bsonMax": facade.bsonMax(),
+                  "maxMessageSizeBytes": facade.maxMessageSizeBytes(),
+                  "maxWriteBatchSize": facade.maxWriteBatchSize()
+               };
+            }
+            function limitText(doc) {
+               return doc ? `${doc.bsonMax}/${doc.maxMessageSizeBytes}/${doc.maxWriteBatchSize}` : '';
+            }
+            function limitsOk(doc) {
+               return !!(doc
+                  && Number.isFinite(doc.bsonMax) && doc.bsonMax > 0
+                  && Number.isFinite(doc.maxMessageSizeBytes) && doc.maxMessageSizeBytes > 0
+                  && Number.isFinite(doc.maxWriteBatchSize) && doc.maxWriteBatchSize > 0);
+            }
+            const limParent = call(() => limitTriple(parentFacade));
+            const limAdmin = call(() => limitTriple(adminFacade));
+            const limSame = limParent.ok && limAdmin.ok && limitsOk(limParent.value)
+               && limitText(limParent.value) === limitText(limAdmin.value);
+            check(
+               'parent and admin BSON limits match',
+               limSame,
+               limSame ? limitText(limParent.value) : 'differ'
+            );
+            let trappedLimits = null;
+            (function shadowLimits() {
+               const db = admin;
+               void db;
+               trappedLimits = call(() => bsonLimits());
+            })();
+            const trappedSame = trappedLimits && trappedLimits.ok && limSame
+               && limitText(trappedLimits.value) === limitText(limParent.value);
+            check(
+               'bsonLimits() inside const db = admin still reads the shell client',
+               !!trappedSame,
+               trappedLimits && trappedLimits.ok
+                  ? (trappedSame ? 'match' : 'differ')
+                  : (trappedLimits && trappedLimits.error)
             );
          }
 
