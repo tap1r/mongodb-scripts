@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 /*
  *  Name: "mdblib.js"
- *  Version: "2.5.0"
+ *  Version: "2.6.0"
  *  Description: mongosh shell helper library
  *  Disclaimer: https://raw.githubusercontent.com/tap1r/mongodb-scripts/master/DISCLAIMER.md
  *  Authors: ["tap1r <luke.prochazka@gmail.com>"]
@@ -12,7 +12,10 @@
  *  This file is mongosh-only. TopologySnapshot.fromSession() lists cluster
  *  identity; materializeNodes({ depth }) gathers remotes via child Mongo()
  *  (no load of discovery.js). resolveOptions overlays JSONC then --eval.
- *  2.5.0: for(handle) also binds listCatalog and catalog. listCatalog is
+ *  2.6.0: for(handle) also binds hostInfo. hostInfo is the full document on
+ *  that client. host() stays the snapshot hostname. Free hostInfo() stays
+ *  the shell session. 2.5.0: for(handle) also binds listCatalog and catalog.
+ *  listCatalog is
  *  $listCatalog on that client. catalog is listCatalogSnapshot on that
  *  client. Free $listCatalog() and listCatalogSnapshot() stay the shell
  *  session. A bound catalog uses that client's hello for read preference
@@ -40,7 +43,7 @@
 if (typeof __lib === 'undefined') (
    __lib = {
       "name": "mdblib.js",
-      "version": "2.5.0"
+      "version": "2.6.0"
    });
 
 /*  Notes:
@@ -1449,8 +1452,8 @@ async function withChildSession(mongo, fn) {
     *  snapshot fields. The child entry starts cold. __collStatsOnMongos is
     *  still one global and is restored with db. materializeNodes uses this.
     *  mdblib.for(handle) binds hello, name, snapshot, identity, scope,
-    *  serverVer, fCV, host, stats, collStats, databases, collections,
-    *  listCatalog, and catalog for this Database.
+    *  serverVer, fCV, host, hostInfo, stats, collStats, databases,
+    *  collections, listCatalog, and catalog for this Database.
     */
    const parentDb = db;
    const parentCollStats = __collStatsOnMongos;
@@ -2302,8 +2305,8 @@ function fCV(ver = false) {
 function hostOn(handle) {
    /*
     *  Snapshot hostname for this Database's client. Sibling databases
-    *  share it. This is the string on the snapshot, not the hostInfo
-    *  document. hostInfo() stays the shell helper.
+    *  share it. This is the string on the snapshot. hostInfo() is the
+    *  full document. Free hostInfo() stays the shell helper.
     */
    const snap = sessionSnapshot(handle) || {};
    return snap.hostname == null ? '' : String(snap.hostname);
@@ -2358,17 +2361,22 @@ function hostNameFromHostPort(value) {
    return (/^\d+$/).test(s.substring(last + 1)) ? s.substring(0, last) : s;
 }
 
-function hostInfo() {
+function hostInfo(handle) {
    /*
-    *  Forward compatibility with db.hostInfo()
+    *  Forward compatibility with db.hostInfo().
+    *  No argument uses the shell client. A Database argument reads that
+    *  client. for(handle).hostInfo closes over it. host() stays the
+    *  snapshot hostname.
     *  Hostname: hostInfo.system.hostname, else serverStatus().host (M0/Flex),
     *  else hello().me (mongod; often absent on mongos), else unknown.
     *  mongos: hello().msg === 'isdbgrid' / serverStatus().process === 'mongos';
     *  the mongos host name is OS hostname or serverStatus().host, not hello().me.
     */
+   const bound = handle && typeof handle.adminCommand === 'function';
+   const target = databaseOf(handle);
    let info = {};
    try {
-      info = db.hostInfo();
+      info = target.hostInfo() || {};
    } catch (_) {
       // Atlas M0/Flex, serverless, or unauthorized
    }
@@ -2378,12 +2386,22 @@ function hostInfo() {
 
    let hostname = '';
    try {
-      hostname = hostNameFromHostPort(serverStatus().host);
+      let status;
+      if (bound) {
+         let readPref = 'primaryPreferred';
+         try {
+            if (helloOn(target).secondary) readPref = 'secondaryPreferred';
+         } catch (_) { /* primaryPreferred */ }
+         status = serverStatus({}, readPref, target);
+      } else {
+         status = serverStatus();
+      }
+      hostname = hostNameFromHostPort(status && status.host);
    } catch (_) { /* fall through */ }
 
    if (!hostname) {
       try {
-         const helloDoc = hello();
+         const helloDoc = bound ? helloOn(target) : hello();
          hostname = hostNameFromHostPort(helloDoc.me);
          if (!hostname && helloDoc.msg !== 'isdbgrid' && typeof helloDoc.me === 'undefined') {
             hostname = 'serverless';
@@ -2631,7 +2649,8 @@ mdblib = {
        *  Shell commands stay synchronous. identity and scope are not cached
        *  as a second snapshot. scope is not stored on the Mongo client.
        *  serverVer, fCV, host, and isSharded read this client's slot.
-       *  stats and collStats run on this Database. databases lists that
+       *  hostInfo is the full document on this client. stats and collStats
+       *  run on this Database. databases lists that
        *  client. collections lists this Database. listCatalog and catalog
        *  run on this client.
        */
@@ -2647,6 +2666,7 @@ mdblib = {
          "serverVerString": () => serverVerString(target),
          "fCV": (ver) => fCVOn(target, ver),
          "host": () => hostOn(target),
+         "hostInfo": () => hostInfo(target),
          "isSharded": () => isShardedOn(target),
          "stats": (dbName) => $stats(dbName, target),
          "collStats": (collName, owningShardCache) => $collStats(

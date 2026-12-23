@@ -2,14 +2,14 @@
 (async() => {
    /*
     *  Name: "ctxDemo.js"
-    *  Version: "0.2.8"
+    *  Version: "0.2.9"
     *  Description: "demonstrates db injection after load() — lexical scope vs mdblib.for(db)"
     *  Disclaimer: "https://raw.githubusercontent.com/tap1r/mongodb-scripts/master/DISCLAIMER.md"
     *  Authors: ["tap1r <luke.prochazka@gmail.com>"]
     *  Roadmap: "https://raw.githubusercontent.com/tap1r/mongodb-scripts/master/ROADMAP.md" (required context)
     *
     *  Legacy archive line: v0.1.0 in legacy/mongo-shell is the frozen sketch
-    *  (it still falls back to isMaster). This live file is v0.2.8 on the
+    *  (it still falls back to isMaster). This live file is v0.2.9 on the
     *  mongosh line. See ROADMAP.md → ctxDemo.js.
     *
     *  Notes:
@@ -18,7 +18,7 @@
     *  - section 8 loads mdblib.js when for() is not already loaded, from
     *    $MDBLIB, ~/.mongodb, or the working directory. It prints pass or fail
     *    for name, identity, the lexical trap, a shared snapshot, scope,
-    *    serverVer, fCV, host, isSharded, stats, collStats, databases,
+    *    serverVer, fCV, host, hostInfo, isSharded, stats, collStats, databases,
     *    collections, and catalog on the shell client. On a shared tier a
     *    hidden admin or system.version passes when the siblings agree.
     *    It does not throw. A missing file skips it. An already loaded
@@ -674,8 +674,8 @@
    banner('8. Real mdblib on the shell client');
    explain(`
    Use case: load mdblib.js and check name, identity, the lexical trap, a
-   shared snapshot, scope, serverVer, fCV, host, stats, collStats, databases,
-   collections, and catalog on the shell client.
+   shared snapshot, scope, serverVer, fCV, host, hostInfo, stats, collStats,
+   databases, collections, and catalog on the shell client.
    parent and admin are siblings. Read pass or fail on each line.
    Restriction: shell hello() and stats() stay synchronous, so this section
    does not repeat section 5. Section 5's overlap stays on the stand-in.
@@ -872,6 +872,42 @@
                'serverVer() inside const db = admin still reads the shell client',
                !!(trappedVer && trappedVer.ok && verParent.ok && trappedVer.value === verParent.value),
                trappedVer && trappedVer.ok ? String(trappedVer.value) : (trappedVer && trappedVer.error)
+            );
+         }
+
+         if (typeof parentFacade.hostInfo !== 'function' || typeof adminFacade.hostInfo !== 'function') {
+            console.log('skip  this mdblib has for() and no hostInfo()');
+         } else {
+            function hostNameOf(doc) {
+               return (doc && doc.system && doc.system.hostname) ? String(doc.system.hostname) : '';
+            }
+            const infoParent = call(() => parentFacade.hostInfo());
+            const infoAdmin = call(() => adminFacade.hostInfo());
+            const nameParent = infoParent.ok ? hostNameOf(infoParent.value) : '';
+            const nameAdmin = infoAdmin.ok ? hostNameOf(infoAdmin.value) : '';
+            const snapHost = call(() => parentFacade.host());
+            const infoErr = [infoParent.error, infoAdmin.error].filter(Boolean).join('; ');
+            check(
+               'parent and admin hostInfo() share a hostname',
+               infoParent.ok && infoAdmin.ok && !!nameParent && nameParent === nameAdmin,
+               infoParent.ok && infoAdmin.ok ? (nameParent === nameAdmin ? 'match' : 'differ') : infoErr
+            );
+            check(
+               'for(parent).hostInfo() matches host()',
+               infoParent.ok && snapHost.ok && !!nameParent && nameParent === snapHost.value,
+               infoParent.ok && snapHost.ok ? (nameParent === snapHost.value ? 'match' : 'differ') : (infoParent.error || snapHost.error)
+            );
+            let trappedInfo = null;
+            (function shadowHostInfo() {
+               const db = admin;
+               void db;
+               trappedInfo = call(() => hostInfo());
+            })();
+            const trappedName = trappedInfo && trappedInfo.ok ? hostNameOf(trappedInfo.value) : '';
+            check(
+               'hostInfo() inside const db = admin still reads the shell client',
+               !!(trappedInfo && trappedInfo.ok && nameParent && trappedName === nameParent),
+               trappedInfo && trappedInfo.ok ? (trappedName === nameParent ? 'match' : 'differ') : (trappedInfo && trappedInfo.error)
             );
          }
 
