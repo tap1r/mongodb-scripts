@@ -2,7 +2,7 @@
 (async() => {
    /*
     *  Name: "discovery.js"
-    *  Version: "0.3.2"
+    *  Version: "0.3.3"
     *  Description: "Topology discovery and a named per-member command"
     *  Disclaimer: "https://raw.githubusercontent.com/tap1r/mongodb-scripts/master/DISCLAIMER.md"
     *  Authors: ["tap1r <luke.prochazka@gmail.com>"]
@@ -22,6 +22,12 @@
     *  - only supports driver URI parameters, some driver options may not be supported
     *  - WARNING: debugging may leak credentials
     *
+    *  0.3.3 accepts a function as `command`. Discovery calls it with the
+    *  pinned db, one member at a time. Use that argument. A named function
+    *  is reported under its name. An anonymous function is reported as
+    *  function. A value that is neither a name nor a function throws
+    *  before the walk. A function that loads a library, or closes over
+    *  the shell db, still waits on for(db).
     *  0.3.2 selects the per-member job with `command`. The default is
     *  memberHello. --eval 'var command = "whatsmyuri"'. The other names
     *  call the in-file stubs. autoCompact and compact do not load those
@@ -52,6 +58,8 @@
    // Example: mongosh --host "replset/localhost" discovery.js
 
    // Example: mongosh --host "replset/localhost" --eval 'var command = "whatsmyuri"' discovery.js
+
+   // Example: mongosh --host "replset/localhost" --eval 'var command = function ping(db) { return db.adminCommand({ ping: 1 }); }' discovery.js
 
    // command names: memberHello (default), whatsmyuri, autoCompact, compact,
    // dbList, appendOplogNote, shardingState, memberCmd, mongosCmd, shardCmd,
@@ -793,17 +801,36 @@
       };
    }
 
-   function commandName() {
+   function readCommand() {
       /*
-       *  --eval 'var command = "..."' is a global. This IIFE is strict, so
-       *  the name is only read. The default stays memberHello.
+       *  --eval 'var command = ...' is a global. This IIFE is strict, so
+       *  the value is only read.
        */
-      let name = '';
-      if (typeof command === 'string') name = command.trim();
-      if (!name && typeof globalThis !== 'undefined' && typeof globalThis.command === 'string') {
-         name = globalThis.command.trim();
+      if (typeof command !== 'undefined') return command;
+      if (typeof globalThis !== 'undefined' && typeof globalThis.command !== 'undefined') return globalThis.command;
+      return undefined;
+   }
+
+   function commandSpec() {
+      /*
+       *  A string selects a stub. A function is the command. The default
+       *  string is memberHello. The function is called with the pinned db.
+       */
+      const value = readCommand();
+      if (typeof value === 'function') {
+         const label = typeof value.name === 'string' ? value.name.trim() : '';
+         return { "kind": 'fn', "name": label || 'function', "fn": value };
       }
-      return name || 'memberHello';
+      if (value != null && typeof value !== 'string') {
+         throw new Error('discovery.js: command must be a name or a function');
+      }
+      const name = (typeof value === 'string' && value.trim()) ? value.trim() : 'memberHello';
+      const resolved = resolveCommand(name);
+      return {
+         "kind": resolved.name === 'memberHello' ? 'script' : 'fn',
+         "name": resolved.name,
+         "fn": resolved.fn
+      };
    }
 
    function commandTable() {
@@ -846,7 +873,7 @@
             } catch (e) {
                warnings.push({ "code": 'hello', "message": errorText(e) });
             }
-            if (spec.name === 'memberHello') {
+            if (spec.kind === 'script') {
                clearMemberHello();
                const loaded = await load(scriptPath);
                const identity = readMemberHello(loaded);
@@ -855,7 +882,7 @@
             }
             return await spec.fn(db);
          });
-         if (spec.name === 'memberHello') {
+         if (spec.kind === 'script') {
             if (!payload || typeof payload !== 'object') {
                return memberResult(member, false, null, warnings, 'memberHello.js returned no result');
             }
@@ -905,8 +932,8 @@
        *  not targets. Standalone and load-balanced types stay TBA.
        *  An unknown command throws before any connection.
        */
-      const spec = resolveCommand(commandName());
-      const scriptPath = spec.name === 'memberHello' ? findScript('memberHello.js') : '';
+      const spec = commandSpec();
+      const scriptPath = spec.kind === 'script' ? findScript('memberHello.js') : '';
       const topology = discoverTopology();
       const members = await orderDataMembers(topology.members);
       const results = { "members": [] };
