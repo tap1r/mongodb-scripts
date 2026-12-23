@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 /*
  *  Name: "mdblib.js"
- *  Version: "2.7.0"
+ *  Version: "2.8.0"
  *  Description: mongosh shell helper library
  *  Disclaimer: https://raw.githubusercontent.com/tap1r/mongodb-scripts/master/DISCLAIMER.md
  *  Authors: ["tap1r <luke.prochazka@gmail.com>"]
@@ -12,6 +12,9 @@
  *  This file is mongosh-only. TopologySnapshot.fromSession() lists cluster
  *  identity; materializeNodes({ depth }) gathers remotes via child Mongo()
  *  (no load of discovery.js). resolveOptions overlays JSONC then --eval.
+ *  2.8.0: for(handle) also binds serverStatus. An omitted read preference
+ *  uses that client's hello. null still skips hello and runs on the
+ *  connected member. Free serverStatus() stays the shell session.
  *  2.7.0: for(handle) also binds serverCmdLineOpts. That is the command
  *  document on that client. A denied command returns parsed.storage.dbPath
  *  "unknown". Free serverCmdLineOpts() stays the shell session.
@@ -46,7 +49,7 @@
 if (typeof __lib === 'undefined') (
    __lib = {
       "name": "mdblib.js",
-      "version": "2.7.0"
+      "version": "2.8.0"
    });
 
 /*  Notes:
@@ -1455,7 +1458,8 @@ async function withChildSession(mongo, fn) {
     *  snapshot fields. The child entry starts cold. __collStatsOnMongos is
     *  still one global and is restored with db. materializeNodes uses this.
     *  mdblib.for(handle) binds hello, name, snapshot, identity, scope,
-    *  serverVer, fCV, host, hostInfo, serverCmdLineOpts, stats, collStats,
+    *  serverVer, fCV, host, hostInfo, serverCmdLineOpts, serverStatus,
+    *  stats, collStats,
     *  databases, collections, listCatalog, and catalog for this Database.
     */
    const parentDb = db;
@@ -2656,7 +2660,8 @@ mdblib = {
        *  as a second snapshot. scope is not stored on the Mongo client.
        *  serverVer, fCV, host, and isSharded read this client's slot.
        *  hostInfo is the full document on this client. serverCmdLineOpts is
-       *  that client's command document. stats and collStats
+       *  that client's command document. serverStatus runs on this client.
+       *  stats and collStats
        *  run on this Database. databases lists that
        *  client. collections lists this Database. listCatalog and catalog
        *  run on this client.
@@ -2675,6 +2680,7 @@ mdblib = {
          "host": () => hostOn(target),
          "hostInfo": () => hostInfo(target),
          "serverCmdLineOpts": () => serverCmdLineOpts(target),
+         "serverStatus": (opts, readPref) => serverStatus(opts, readPref, target),
          "isSharded": () => isShardedOn(target),
          "stats": (dbName) => $stats(dbName, target),
          "collStats": (collName, owningShardCache) => $collStats(
@@ -2741,25 +2747,29 @@ function serverStatus(serverStatusOptions = {}, statusReadPref, handle) {
    /*
     *  opt-in version of db.serverStatus().
     *  Second argument:
-    *    undefined — hello().secondary selects secondaryPreferred on a
-    *      secondary, otherwise primaryPreferred. Not the stats readPref.
+    *    undefined — that client's hello when a Database was passed,
+    *      otherwise the shell hello(). secondary selects
+    *      secondaryPreferred, otherwise primaryPreferred. Not the stats
+    *      readPref.
     *    string — that read preference, no extra hello().
     *    null — no read preference and no hello(); the command runs on the
     *      connected member (autoCompact's poll).
     *  A thrown command returns { ok: 0, error } and does not throw.
     *  error is the caught value. Callers that already pass a read
     *  preference are unchanged. The third argument is a Database. Omitted,
-    *  the command uses the shell db. An omitted read preference still
-    *  calls the shell hello().
+    *  the command uses the shell db. An omitted read preference uses that
+    *  Database's hello when a Database was passed, and the shell hello
+    *  otherwise. null still skips hello.
     */
-   const target = (handle && typeof handle.adminCommand === 'function') ? handle : db;
+   const bound = handle && typeof handle.adminCommand === 'function';
+   const target = bound ? handle : db;
    let commandOptions;
    if (statusReadPref !== null) {
       let readPreference = statusReadPref;
       if (typeof readPreference === 'undefined') {
          let onSecondary = false;
          try {
-            onSecondary = !!(hello().secondary);
+            onSecondary = bound ? !!helloOn(handle).secondary : !!hello().secondary;
          } catch (_) {
             onSecondary = false;
          }

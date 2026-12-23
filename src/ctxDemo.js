@@ -2,14 +2,14 @@
 (async() => {
    /*
     *  Name: "ctxDemo.js"
-    *  Version: "0.2.10"
+    *  Version: "0.2.11"
     *  Description: "demonstrates db injection after load() — lexical scope vs mdblib.for(db)"
     *  Disclaimer: "https://raw.githubusercontent.com/tap1r/mongodb-scripts/master/DISCLAIMER.md"
     *  Authors: ["tap1r <luke.prochazka@gmail.com>"]
     *  Roadmap: "https://raw.githubusercontent.com/tap1r/mongodb-scripts/master/ROADMAP.md" (required context)
     *
     *  Legacy archive line: v0.1.0 in legacy/mongo-shell is the frozen sketch
-    *  (it still falls back to isMaster). This live file is v0.2.10 on the
+    *  (it still falls back to isMaster). This live file is v0.2.11 on the
     *  mongosh line. See ROADMAP.md → ctxDemo.js.
     *
     *  Notes:
@@ -18,8 +18,8 @@
     *  - section 8 loads mdblib.js when for() is not already loaded, from
     *    $MDBLIB, ~/.mongodb, or the working directory. It prints pass or fail
     *    for name, identity, the lexical trap, a shared snapshot, scope,
-    *    serverVer, fCV, host, hostInfo, serverCmdLineOpts, isSharded,
-    *    stats, collStats, databases, collections, and catalog on the
+    *    serverVer, fCV, host, hostInfo, serverCmdLineOpts, serverStatus,
+    *    isSharded, stats, collStats, databases, collections, and catalog on the
     *    shell client. On a shared tier a hidden admin or system.version
     *    passes when the siblings agree.
     *    It does not throw. A missing file skips it. An already loaded
@@ -676,7 +676,8 @@
    explain(`
    Use case: load mdblib.js and check name, identity, the lexical trap, a
    shared snapshot, scope, serverVer, fCV, host, hostInfo, serverCmdLineOpts,
-   stats, collStats, databases, collections, and catalog on the shell client.
+   serverStatus, stats, collStats, databases, collections, and catalog on the
+   shell client.
    parent and admin are siblings. Read pass or fail on each line.
    Restriction: shell hello() and stats() stay synchronous, so this section
    does not repeat section 5. Section 5's overlap stays on the stand-in.
@@ -940,6 +941,49 @@
                'serverCmdLineOpts() inside const db = admin still reads the shell client',
                !!(trappedOpts && trappedOpts.ok && pathParent && trappedPath === pathParent),
                trappedOpts && trappedOpts.ok ? (trappedPath === pathParent ? 'match' : 'differ') : (trappedOpts && trappedOpts.error)
+            );
+         }
+
+         if (typeof parentFacade.serverStatus !== 'function' || typeof adminFacade.serverStatus !== 'function') {
+            console.log('skip  this mdblib has for() and no serverStatus()');
+         } else {
+            function statusProc(doc) {
+               return (doc && doc.ok === 1 && doc.process != null) ? String(doc.process) : '';
+            }
+            function statusDenied(doc) {
+               return !!(doc && doc.ok !== 1);
+            }
+            const statusParent = call(() => parentFacade.serverStatus());
+            const statusAdmin = call(() => adminFacade.serverStatus());
+            const procParent = statusParent.ok ? statusProc(statusParent.value) : '';
+            const procAdmin = statusAdmin.ok ? statusProc(statusAdmin.value) : '';
+            const deniedPair = statusParent.ok && statusAdmin.ok
+               && statusDenied(statusParent.value) && statusDenied(statusAdmin.value);
+            const statusErr = [statusParent.error, statusAdmin.error].filter(Boolean).join('; ');
+            check(
+               'parent and admin serverStatus() share a process',
+               statusParent.ok && statusAdmin.ok && (
+                  (!!procParent && procParent === procAdmin) || deniedPair
+               ),
+               deniedPair ? 'denied' : (procParent === procAdmin ? procParent : 'differ') || statusErr
+            );
+            let trappedStatus = null;
+            (function shadowStatus() {
+               const db = admin;
+               void db;
+               trappedStatus = call(() => serverStatus());
+            })();
+            const trappedProc = trappedStatus && trappedStatus.ok ? statusProc(trappedStatus.value) : '';
+            const trappedDenied = trappedStatus && trappedStatus.ok && statusDenied(trappedStatus.value);
+            const parentDenied = statusParent.ok && statusDenied(statusParent.value);
+            check(
+               'serverStatus() inside const db = admin still reads the shell client',
+               !!(trappedStatus && trappedStatus.ok && (
+                  (procParent && trappedProc === procParent) || (parentDenied && trappedDenied)
+               )),
+               trappedStatus && trappedStatus.ok
+                  ? (trappedDenied ? 'denied' : trappedProc)
+                  : (trappedStatus && trappedStatus.error)
             );
          }
 
