@@ -2,14 +2,14 @@
 (async() => {
    /*
     *  Name: "ctxDemo.js"
-    *  Version: "0.2.5"
+    *  Version: "0.2.6"
     *  Description: "demonstrates db injection after load() — lexical scope vs mdblib.for(db)"
     *  Disclaimer: "https://raw.githubusercontent.com/tap1r/mongodb-scripts/master/DISCLAIMER.md"
     *  Authors: ["tap1r <luke.prochazka@gmail.com>"]
     *  Roadmap: "https://raw.githubusercontent.com/tap1r/mongodb-scripts/master/ROADMAP.md" (required context)
     *
     *  Legacy archive line: v0.1.0 in legacy/mongo-shell is the frozen sketch
-    *  (it still falls back to isMaster). This live file is v0.2.5 on the
+    *  (it still falls back to isMaster). This live file is v0.2.6 on the
     *  mongosh line. See ROADMAP.md → ctxDemo.js.
     *
     *  Notes:
@@ -18,9 +18,9 @@
     *  - section 8 loads mdblib.js when for() is not already loaded, from
     *    $MDBLIB, ~/.mongodb, or the working directory. It prints pass or fail
     *    for name, identity, the lexical trap, a shared snapshot, scope,
-    *    serverVer, fCV, host, isSharded, stats, and collStats on the shell
-    *    client. It does not throw. A missing file skips it. An already
-    *    loaded library is left in place
+    *    serverVer, fCV, host, isSharded, stats, collStats, databases, and
+    *    collections on the shell client. It does not throw. A missing file
+    *    skips it. An already loaded library is left in place
     *  - hello() only. No isMaster fallback (SERVER-49989; replies differ)
     *  - sibling getSiblingDB() handles share one Mongo client
     *  - a targeted context is a directConnection client to one hello.hosts
@@ -672,7 +672,8 @@
    banner('8. Real mdblib on the shell client');
    explain(`
    Use case: load mdblib.js and check name, identity, the lexical trap, a
-   shared snapshot, scope, serverVer, fCV, host, stats, and collStats on the shell client.
+   shared snapshot, scope, serverVer, fCV, host, stats, collStats, databases,
+   and collections on the shell client.
    parent and admin are siblings. Read pass or fail on each line.
    Restriction: shell hello() and stats() stay synchronous, so this section
    does not repeat section 5. Section 5's overlap stays on the stand-in.
@@ -979,6 +980,107 @@
                !collError && !!collDoc && !collDoc.statsError
                   && collNames.some(ns => ns === 'admin.system.version'),
                collError || (collDoc && collDoc.statsError) || collNames.join(',') || 'no document'
+            );
+         }
+
+         const hasCatalog = typeof parentFacade.databases === 'function'
+            && typeof adminFacade.databases === 'function'
+            && typeof parentFacade.collections === 'function'
+            && typeof adminFacade.collections === 'function'
+            && typeof parentFacade.isReplSet === 'function'
+            && typeof adminFacade.isReplSet === 'function';
+         if (!hasCatalog) {
+            console.log('skip  this mdblib has for() and no databases() or collections()');
+         } else {
+            const dbParent = call(() => parentFacade.databases());
+            const dbAdmin = call(() => adminFacade.databases());
+            const parentList = dbParent.ok && Array.isArray(dbParent.value) ? dbParent.value.slice().sort() : null;
+            const adminList = dbAdmin.ok && Array.isArray(dbAdmin.value) ? dbAdmin.value.slice().sort() : null;
+            check(
+               'for(admin).databases() includes admin',
+               !!(adminList && adminList.indexOf('admin') !== -1),
+               dbAdmin.ok ? (adminList ? adminList.join(',') : 'not a list') : dbAdmin.error
+            );
+            check(
+               'parent and admin databases() match on the shell client',
+               !!(parentList && adminList && parentList.join('\n') === adminList.join('\n')),
+               dbParent.ok ? (parentList ? String(parentList.length) : 'not a list') : dbParent.error
+            );
+            const replParent = call(() => parentFacade.isReplSet());
+            const replAdmin = call(() => adminFacade.isReplSet());
+            check(
+               'for(admin).isReplSet() matches the shell client',
+               replParent.ok && replAdmin.ok && replParent.value === replAdmin.value,
+               replParent.ok ? String(replParent.value) : replParent.error
+            );
+            let trappedRepl = null;
+            (function shadowRepl() {
+               const db = admin;
+               void db;
+               trappedRepl = call(() => isReplSet());
+            })();
+            check(
+               'isReplSet() inside const db = admin still reads the shell client',
+               !!(trappedRepl && trappedRepl.ok && replParent.ok && trappedRepl.value === replParent.value),
+               trappedRepl && trappedRepl.ok ? String(trappedRepl.value) : (trappedRepl && trappedRepl.error)
+            );
+            function collectionNames(rows) {
+               return (Array.isArray(rows) ? rows : [])
+                  .map(row => row && row.name)
+                  .filter(name => typeof name === 'string')
+                  .sort();
+            }
+            let parentCols = null;
+            let adminCols = null;
+            let parentColError = null;
+            let adminColError = null;
+            try {
+               parentCols = collectionNames(await parentFacade.collections());
+            } catch (e) {
+               parentColError = scrub(e && (e.errmsg || e.message) || e);
+            }
+            try {
+               adminCols = collectionNames(await adminFacade.collections());
+            } catch (e) {
+               adminColError = scrub(e && (e.errmsg || e.message) || e);
+            }
+            check(
+               'for(admin).collections() includes system.version',
+               !adminColError && !!adminCols && adminCols.indexOf('system.version') !== -1,
+               adminColError || (adminCols ? adminCols.join(',') : 'no list')
+            );
+            if (parent.getName() === 'admin') {
+               check(
+                  'shell database is admin and both collection lists match',
+                  !parentColError && !adminColError && !!parentCols && !!adminCols
+                     && parentCols.join('\n') === adminCols.join('\n')
+               );
+            } else {
+               check(
+                  'parent and admin collection lists differ',
+                  !parentColError && !adminColError && !!parentCols && !!adminCols
+                     && parentCols.join('\n') !== adminCols.join('\n'),
+                  `${parentCols && parentCols.length} / ${adminCols && adminCols.length}`
+               );
+            }
+            let trappedCols = null;
+            let trappedColError = null;
+            try {
+               trappedCols = await (async function shadowCols() {
+                  const db = admin;
+                  void db;
+                  return collectionNames(await fetchCollectionInfos());
+               })();
+            } catch (e) {
+               trappedColError = scrub(e && (e.errmsg || e.message) || e);
+            }
+            check(
+               'fetchCollectionInfos() inside const db = admin still lists the shell database',
+               !trappedColError && !!trappedCols && !!parentCols
+                  && trappedCols.join('\n') === parentCols.join('\n')
+                  && (parent.getName() === 'admin' || !adminCols
+                     || trappedCols.join('\n') !== adminCols.join('\n')),
+               trappedColError || (trappedCols ? String(trappedCols.length) : 'no list')
             );
          }
 

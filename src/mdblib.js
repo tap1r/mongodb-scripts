@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 /*
  *  Name: "mdblib.js"
- *  Version: "2.3.0"
+ *  Version: "2.4.0"
  *  Description: mongosh shell helper library
  *  Disclaimer: https://raw.githubusercontent.com/tap1r/mongodb-scripts/master/DISCLAIMER.md
  *  Authors: ["tap1r <luke.prochazka@gmail.com>"]
@@ -12,8 +12,11 @@
  *  This file is mongosh-only. TopologySnapshot.fromSession() lists cluster
  *  identity; materializeNodes({ depth }) gathers remotes via child Mongo()
  *  (no load of discovery.js). resolveOptions overlays JSONC then --eval.
- *  2.3.0: for(handle) also binds stats and collStats. stats is the full $stats
- *  document on that Database. collStats is $collStats on that Database.
+ *  2.4.0: for(handle) also binds databases, collections, and isReplSet.
+ *  databases is listDatabases on that client. collections is
+ *  listCollections on that Database. Free getDBNames() and
+ *  fetchCollectionInfos() stay the shell session. 2.3.0 binds stats and
+ *  collStats. stats is the full $stats document. collStats is $collStats.
  *  Free $stats() and $collStats() stay the shell session. A bound call
  *  uses that client's hello for read preference and does not read the
  *  global readPref. 2.2.0 binds serverVer, serverVerString, fCV, host,
@@ -32,7 +35,7 @@
 if (typeof __lib === 'undefined') (
    __lib = {
       "name": "mdblib.js",
-      "version": "2.3.0"
+      "version": "2.4.0"
    });
 
 /*  Notes:
@@ -1441,7 +1444,8 @@ async function withChildSession(mongo, fn) {
     *  snapshot fields. The child entry starts cold. __collStatsOnMongos is
     *  still one global and is restored with db. materializeNodes uses this.
     *  mdblib.for(handle) binds hello, name, snapshot, identity, scope,
-    *  serverVer, fCV, host, stats, and collStats for this Database.
+    *  serverVer, fCV, host, stats, collStats, databases, and collections
+    *  for this Database.
     */
    const parentDb = db;
    const parentCollStats = __collStatsOnMongos;
@@ -1972,11 +1976,21 @@ function $floor(num) {
    return Math.floor(num);
 }
 
+function isReplSetOn(handle) {
+   /*
+    *  True when this Database's hello advertises hosts. No argument reads
+    *  the shell client.
+    */
+   const doc = helloOn(handle) || {};
+   return typeof doc.hosts !== 'undefined';
+}
+
 function isReplSet() {
    /*
-    *  Determine if the current host is a replSet member
+    *  Shell-session replSet check. A second Database uses
+    *  mdblib.for(handle).isReplSet.
     */
-   return typeof hello().hosts !== 'undefined';
+   return isReplSetOn(null);
 }
 
 function isShardedOn(handle) {
@@ -1995,21 +2009,22 @@ function isSharded() {
    return isShardedOn(null);
 }
 
-function getDBNames(dbFilter = /^.+/) {
+function getDBNames(dbFilter = /^.+/, handle) {
    /*
     *  getDBNames substitute for Mongo.getDBNames()
     *  Compass privilege-inferred admin/config/local ghosts are TABLED.
+    *  No Database argument uses the shell client. A Database argument
+    *  lists that client. for(handle).databases closes over it.
     */
-   const atlasHide = hidesDbStatsFreeStorage();
+   const target = databaseOf(handle);
+   const atlasHide = hidesDbStatsFreeStorage(target);
    let command = {
       "listDatabases": 1,
       "nameOnly": true,
       "authorizedDatabases": !atlasHide
    };
    const options = {
-      "readPreference": (typeof readPref !== 'undefined') ? readPref
-         : (hello().secondary) ? 'secondaryPreferred'
-            : 'primaryPreferred'
+      "readPreference": commandReadPreference(handle)
    };
    const filterOptions = 'i';
    const filterRegex = new RegExp(dbFilter, filterOptions);
@@ -2020,13 +2035,14 @@ function getDBNames(dbFilter = /^.+/) {
       // Atlas shared/serverless reject listDatabases.filter; client-side regex still applies.
       command.filter = filter;
    }
-   if (fCV(4.4)) {
+   if (fCVOn(target, 4.4)) {
       // ignoring comment on unsupported versions
       command.comment = comment;
    }
+   const admin = target.getSiblingDB('admin');
    const dbs = shellVer(2.0)
-      ? db.getSiblingDB('admin').runCommand(command, options)
-      : db.getSiblingDB('admin').runCommand(command);
+      ? admin.runCommand(command, options)
+      : admin.runCommand(command);
 
    return dbs.databases.map(({ name }) => name)
       .filter(namespace => !restrictedNamespaces.includes(namespace))
@@ -2610,7 +2626,8 @@ mdblib = {
        *  Shell commands stay synchronous. identity and scope are not cached
        *  as a second snapshot. scope is not stored on the Mongo client.
        *  serverVer, fCV, host, and isSharded read this client's slot.
-       *  stats and collStats run on this Database.
+       *  stats and collStats run on this Database. databases lists that
+       *  client. collections lists this Database.
        */
       const target = databaseOf(handle);
       return {
@@ -2628,6 +2645,11 @@ mdblib = {
          "stats": (dbName) => $stats(dbName, target),
          "collStats": (collName, owningShardCache) => $collStats(
             target.getName(), collName, owningShardCache, target
+         ),
+         "isReplSet": () => isReplSetOn(target),
+         "databases": (dbFilter) => getDBNames(dbFilter, target),
+         "collections": (filter, options) => fetchCollectionInfos(
+            target.getName(), filter, options, target
          )
       };
    },
@@ -3302,22 +3324,26 @@ async function fetchDbStats(dbName, handle) {
    }
 }
 
-async function fetchCollectionInfos(dbName = db.getName(), filter = {}, options) {
+async function fetchCollectionInfos(dbName, filter = {}, options, handle) {
    /*
     *  Async getCollectionInfos. Driver listCollections().toArray() so
     *  mapPool overlaps. Shell getCollectionInfos is synchronous. Defaults
     *  match dbstats: nameOnly + authorizedCollections. Do not await the
     *  live cursor (thenable drains); drainAggCursor uses toArray().
+    *  No database argument uses the shell db. A Database in the fourth
+    *  argument is the client. for(handle).collections closes over it.
     */
-   const handle = db.getSiblingDB(dbName);
+   const target = databaseOf(handle);
+   const name = (dbName == null) ? target.getName() : dbName;
+   const collHandle = target.getSiblingDB(name);
    const opts = Object.assign({
       "nameOnly": true,
       "authorizedCollections": true
    }, options || {});
    const spec = (filter == null) ? {} : filter;
-   const cursor = driverListCollections(handle, spec, opts);
+   const cursor = driverListCollections(collHandle, spec, opts);
    if (cursor) return drainAggCursor(cursor);
-   let infos = handle.getCollectionInfos(spec, opts);
+   let infos = collHandle.getCollectionInfos(spec, opts);
    infos = await awaitPlain(infos);
    return Array.isArray(infos) ? infos : [];
 }
@@ -3667,15 +3693,19 @@ async function listCatalogSnapshot(mode = 'auto', opts = {}) {
    return catalogSnapshotResult('legacy', [], false);
 }
 
-function collStatsReadPreference(handle) {
+function commandReadPreference(handle) {
    /*
-    *  Shell $collStats keeps the global readPref when a script set one.
+    *  Shell commands keep the global readPref when a script set one.
     *  A Database argument uses that client's hello and leaves readPref.
     */
    const bound = handle && typeof handle.adminCommand === 'function';
    if (!bound && typeof readPref !== 'undefined') return readPref;
    const helloDoc = bound ? helloOn(handle) : hello();
    return helloDoc.secondary ? 'secondaryPreferred' : 'primaryPreferred';
+}
+
+function collStatsReadPreference(handle) {
+   return commandReadPreference(handle);
 }
 
 async function $collStats(dbName, collName = '', owningShardCache = null, handle) {
