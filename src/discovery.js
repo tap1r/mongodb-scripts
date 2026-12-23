@@ -40,7 +40,9 @@
     *  topology walk.
     *
     *  TBA:
-    *  - for(db), then load() of a real script such as autoCompact.js
+    *  - load() of a real script such as autoCompact.js. mdblib.for(handle)
+    *    covers hello, name, and snapshot. A loaded script that reads free
+    *    db still runs under the global swap.
     *  - Add standalone host discovery
     *  - Add LoadBalanced topology type
     *  - Add support for arbiters as targets
@@ -640,6 +642,15 @@
    }
 
    function clearSessionSnapshot() {
+      /*
+       *  Drop the snapshot for the current db's Mongo client.
+       *  mdblib 2.0 exposes clearSessionFor. The property assignments are
+       *  the one-slot library (tag mdblib-1.6.0).
+       */
+      if (typeof clearSessionFor === 'function') {
+         clearSessionFor((typeof db !== 'undefined') ? db : null);
+         return;
+      }
       if (typeof sessionSnapshot !== 'function') return;
       sessionSnapshot.cached = null;
       sessionSnapshot.helloDoc = null;
@@ -657,23 +668,21 @@
    async function withDirectMember(host, fn) {
       /*
        *  Pin one mongod. connect() returns a new Database.
-       *  Save the shell db first: withChildSession records whatever db is
-       *  current. A loaded script that pulls in mdblib fills sessionSnapshot
-       *  from db. withChildSession exists only after that library loads.
+       *  Save the shell db first. withChildSession swaps db, starts that
+       *  client's snapshot cold, and restores db. The shell slot stays.
+       *  withChildSession exists only after mdblib loads.
        *  memberHello.js does not load it.
        */
       const parentDb = (typeof db !== 'undefined') ? db : null;
       const uri = buildConnectionURI({ "host": host, "targetType": "mongod" });
       let opened = null;
       let mongo = null;
-      let usedChildSession = false;
       try {
          opened = await settle(connect(uri));
          if (parentDb) db = parentDb;
          mongo = (opened && typeof opened.getMongo === 'function') ? opened.getMongo() : null;
          mongo = await settle(mongo);
          if (typeof withChildSession === 'function' && mongo && typeof mongo.getDB === 'function') {
-            usedChildSession = true;
             return await withChildSession(mongo, fn);
          }
          const childDb = (mongo && parentDb && typeof mongo.getDB === 'function')
@@ -685,12 +694,10 @@
             return await fn();
          } finally {
             if (parentDb) db = parentDb;
-            clearSessionSnapshot();
             if (typeof __collStatsOnMongos !== 'undefined') __collStatsOnMongos = undefined;
          }
       } finally {
          if (parentDb) db = parentDb;
-         if (!usedChildSession) clearSessionSnapshot();
          await closeOpened(mongo);
       }
    }

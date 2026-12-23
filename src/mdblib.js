@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 /*
  *  Name: "mdblib.js"
- *  Version: "1.6.0"
+ *  Version: "2.0.0"
  *  Description: mongosh shell helper library
  *  Disclaimer: https://raw.githubusercontent.com/tap1r/mongodb-scripts/master/DISCLAIMER.md
  *  Authors: ["tap1r <luke.prochazka@gmail.com>"]
@@ -12,7 +12,10 @@
  *  This file is mongosh-only. TopologySnapshot.fromSession() lists cluster
  *  identity; materializeNodes({ depth }) gathers remotes via child Mongo()
  *  (no load of discovery.js). resolveOptions overlays JSONC then --eval.
- *  for(db) still TBA. Overlapping topology fan-out is TABLED.
+ *  2.0.0: mdblib.for(handle) binds hello, name, and snapshot. Free hello()
+ *  and sessionSnapshot() stay the shell session. The snapshot is a WeakMap
+ *  keyed by getMongo(). Tag mdblib-1.6.0 is the last one-slot library.
+ *  Overlapping topology fan-out is TABLED.
  *  renderTable paints a sectioned two-column box. tableStyle is the
  *  fuzzer HUD look. JSON takes no stylesheet.
  */
@@ -20,7 +23,7 @@
 if (typeof __lib === 'undefined') (
    __lib = {
       "name": "mdblib.js",
-      "version": "1.6.0"
+      "version": "2.0.0"
    });
 
 /*  Notes:
@@ -36,8 +39,9 @@ if (typeof __lib === 'undefined') (
  *    hello() and serverVer() are first-read on that snapshot (helloDoc,
  *    serverVerParsed). hello(true) re-probes and updates the cache.
  *    load() does not call serverVer()/db.version(); the 4.4 floor runs on
- *    the first sessionSnapshot (ensureServerFloor). withChildSession
- *    clears hello / serverVer sidecars with the snapshot. hello msg isdbgrid
+ *    the first sessionSnapshot (ensureServerFloor). Each Mongo client has
+ *    its own slot. withChildSession swaps db and starts the child slot
+ *    cold; it does not copy snapshot fields. hello msg isdbgrid
  *    still means sharded when serverStatus is {ok:0} and listShards did not
  *    return shards. Snapshot takes serverStatus (wiredTiger:1) after hello;
  *    Atlas shared-tier (atlasVersion or *.mongodb.net host, no wiredTiger,
@@ -91,7 +95,8 @@ if (typeof __lib === 'undefined') (
  *    discovery-style child mongodb:// URIs (do not load discovery.js) and
  *    runs a gather callback on each remote. depth summary|$stats vs expanded
  *    catalog+$collStats; cluster.kind selects the walk (replica/sharded keys
- *    alias depth). Serial global-db swap; not for(db). Do not gather mongos
+ *    alias depth). Serial global-db swap via withChildSession. for(handle)
+ *    binds hello, name, and snapshot and is not this walk. Do not gather mongos
  *    local.* or config (CSRS) from the router when config members are listed.
  *    There is no MetaStats façade.
  *  - Catalog identity first, stats on demand: collection.fetchStats(),
@@ -1422,30 +1427,22 @@ function closeChildMongo(mongo) {
 
 async function withChildSession(mongo, fn) {
    /*
-    *  Serial global-db swap so $stats / $collStats / listCatalogSnapshot
-    *  reuse the current session. Restores db, sessionSnapshot (including
-    *  hello / serverVer sidecars), and __collStatsOnMongos. Not mdblib.for(db).
+    *  Serial adapter. Free helpers follow the global db. The snapshot for
+    *  each Mongo client stays in the WeakMap, so this swap does not copy
+    *  snapshot fields. The child entry starts cold. __collStatsOnMongos is
+    *  still one global and is restored with db. materializeNodes uses this.
+    *  mdblib.for(handle) is the bound hello / name / snapshot facade.
     */
    const parentDb = db;
-   const parentSnap = sessionSnapshot.cached;
-   const parentHello = sessionSnapshot.helloDoc;
-   const parentVer = sessionSnapshot.serverVerParsed;
-   const parentVerStr = sessionSnapshot.serverVerString;
    const parentCollStats = __collStatsOnMongos;
+   const childDb = mongo.getDB(parentDb.getName());
    try {
-      db = mongo.getDB(parentDb.getName());
-      sessionSnapshot.cached = null;
-      sessionSnapshot.helloDoc = null;
-      sessionSnapshot.serverVerParsed = null;
-      sessionSnapshot.serverVerString = null;
+      db = childDb;
+      clearSessionFor(childDb);
       __collStatsOnMongos = undefined;
       return await fn();
    } finally {
       db = parentDb;
-      sessionSnapshot.cached = parentSnap;
-      sessionSnapshot.helloDoc = parentHello;
-      sessionSnapshot.serverVerParsed = parentVer;
-      sessionSnapshot.serverVerString = parentVerStr;
       __collStatsOnMongos = parentCollStats;
    }
 }
@@ -1679,8 +1676,9 @@ class TopologySnapshot {
    async materializeNodes({ depth, replica, sharded, gather, onProgress } = {}) {
       /*
        *  Connect to advertised remotes and run gather(node) on each child
-       *  session. Serial (global db). Overlapping child gathers are TABLED
-       *  (needs for(db) so each child has its own session). Shared-tier /
+       *  session. Serial (global db via withChildSession). for(handle) binds
+       *  hello, name, and snapshot. Overlapping child gathers stay TABLED.
+       *  Shared-tier /
        *  serverless / standalone are a no-op (M0/Flex compact/autoCompact
        *  cannot run; serverless has no replica seeds). Connecting node is
        *  skipped (already topology.aggregate).
@@ -2086,28 +2084,87 @@ function verAtLeast(parsed, ver) {
    return !!(parsed && need && cmpVer(parsed, need) >= 0);
 }
 
-function rememberHelloDoc(doc) {
+const sessionByMongo = new WeakMap();
+let unboundSession = null;
+
+function blankSession() {
+   return {
+      "cached": null,
+      "helloDoc": null,
+      "serverVerParsed": null,
+      "serverVerString": null
+   };
+}
+
+function mongoKey(handle) {
+   try {
+      const target = (handle && typeof handle.getMongo === 'function') ? handle : db;
+      if (target && typeof target.getMongo === 'function') return target.getMongo();
+   } catch (_) { /* no client yet */ }
+   return null;
+}
+
+function sessionSlot(handle) {
+   /*
+    *  One snapshot per Mongo client. Sibling databases share a client.
+    *  A second member does not. No client yet uses one unbound slot.
+    */
+   const mongo = mongoKey(handle);
+   if (!mongo) {
+      if (!unboundSession) unboundSession = blankSession();
+      return unboundSession;
+   }
+   let slot = sessionByMongo.get(mongo);
+   if (!slot) {
+      slot = blankSession();
+      sessionByMongo.set(mongo, slot);
+   }
+   return slot;
+}
+
+function clearSessionFor(handle) {
+   /*
+    *  Drop the snapshot for this Database's client. The next read probes
+    *  again. Free helpers pass no argument and clear the shell client.
+    */
+   const mongo = mongoKey(handle);
+   if (!mongo) {
+      unboundSession = blankSession();
+      return;
+   }
+   sessionByMongo.set(mongo, blankSession());
+}
+
+function databaseOf(handle) {
+   if (handle && typeof handle.adminCommand === 'function') return handle;
+   return db;
+}
+
+function rememberHelloDoc(doc, slot) {
+   const bag = slot || sessionSlot();
    if (doc && typeof doc === 'object') {
-      sessionSnapshot.helloDoc = doc;
-      if (sessionSnapshot.cached) sessionSnapshot.cached.helloDoc = doc;
+      bag.helloDoc = doc;
+      if (bag.cached) bag.cached.helloDoc = doc;
    }
    return doc;
 }
 
-function rememberServerVerParsed(parsed) {
+function rememberServerVerParsed(parsed, slot) {
+   const bag = slot || sessionSlot();
    if (parsed) {
-      sessionSnapshot.serverVerParsed = parsed;
-      if (sessionSnapshot.cached) sessionSnapshot.cached.serverVerParsed = parsed;
+      bag.serverVerParsed = parsed;
+      if (bag.cached) bag.cached.serverVerParsed = parsed;
    }
    return parsed;
 }
 
-function rememberServerVerString(value) {
+function rememberServerVerString(value, slot) {
+   const bag = slot || sessionSlot();
    if (typeof value === 'string' && value) {
-      sessionSnapshot.serverVerString = value;
-      if (sessionSnapshot.cached) sessionSnapshot.cached.serverVerString = value;
+      bag.serverVerString = value;
+      if (bag.cached) bag.cached.serverVerString = value;
    }
-   return sessionSnapshot.serverVerString;
+   return bag.serverVerString;
 }
 
 function formatParsedVer(parsed) {
@@ -2119,41 +2176,45 @@ function serverVerString() {
    /*
     *  Cached binary version string (serverStatus.version / sidecar).
     *  Empty when the snapshot has not run. Does not call db.version().
+    *  Reads the shell client's slot.
     */
-   if (sessionSnapshot.serverVerString) return sessionSnapshot.serverVerString;
-   if (sessionSnapshot.cached && sessionSnapshot.cached.serverVerString) {
-      sessionSnapshot.serverVerString = sessionSnapshot.cached.serverVerString;
-      return sessionSnapshot.serverVerString;
+   const slot = sessionSlot();
+   if (slot.serverVerString) return slot.serverVerString;
+   if (slot.cached && slot.cached.serverVerString) {
+      slot.serverVerString = slot.cached.serverVerString;
+      return slot.serverVerString;
    }
-   const parsed = sessionSnapshot.serverVerParsed
-      || (sessionSnapshot.cached && sessionSnapshot.cached.serverVerParsed);
+   const parsed = slot.serverVerParsed
+      || (slot.cached && slot.cached.serverVerParsed);
    const formatted = formatParsedVer(parsed);
-   if (formatted) rememberServerVerString(formatted);
+   if (formatted) rememberServerVerString(formatted, slot);
    return formatted;
 }
 
-function ensureServerFloor() {
+function ensureServerFloor(slot) {
    /*
     *  mongod/s 4.4 floor after the snapshot has a binary version.
     *  Sets __mdblibServerUnsupported once; does not print.
     */
    if (typeof __mdblibServerUnsupported !== 'undefined') return;
-   const parsed = sessionSnapshot.serverVerParsed
-      || (sessionSnapshot.cached && sessionSnapshot.cached.serverVerParsed);
+   const bag = slot || sessionSlot();
+   const parsed = bag.serverVerParsed
+      || (bag.cached && bag.cached.serverVerParsed);
    if (parsed && !verAtLeast(parsed, 4.4)) {
-      __mdblibServerUnsupported = serverVerString() || formatParsedVer(parsed);
+      __mdblibServerUnsupported = bag.serverVerString || formatParsedVer(parsed);
    }
 }
 
 function cachedServerVerParsed() {
-   if (sessionSnapshot.serverVerParsed) return sessionSnapshot.serverVerParsed;
-   if (sessionSnapshot.cached && sessionSnapshot.cached.serverVerParsed) {
-      sessionSnapshot.serverVerParsed = sessionSnapshot.cached.serverVerParsed;
-      return sessionSnapshot.serverVerParsed;
+   const slot = sessionSlot();
+   if (slot.serverVerParsed) return slot.serverVerParsed;
+   if (slot.cached && slot.cached.serverVerParsed) {
+      slot.serverVerParsed = slot.cached.serverVerParsed;
+      return slot.serverVerParsed;
    }
    const parsed = parseVer(db.version());
-   if (parsed) rememberServerVerString(formatParsedVer(parsed));
-   return rememberServerVerParsed(parsed);
+   if (parsed) rememberServerVerString(formatParsedVer(parsed), slot);
+   return rememberServerVerParsed(parsed, slot);
 }
 
 function serverVer(ver = false) {
@@ -2187,20 +2248,26 @@ function shellVer(ver = false) {
    return verAtLeast(parsed, ver);
 }
 
+function helloOn(handle, refresh) {
+   /*
+    *  { hello: 1 } on this Database, stored on its Mongo client.
+    *  helloOn(handle, true) re-probes. SERVER-49989: send hello, do not
+    *  wrap isMaster. Never pass topologyVersion / maxAwaitTimeMS.
+    *  Shell adminCommand is synchronous. db.hello() stays live.
+    */
+   const slot = sessionSlot(handle);
+   const target = databaseOf(handle);
+   if (refresh !== true && slot.helloDoc) return slot.helloDoc;
+   const doc = target.adminCommand({ "hello": 1 }) || {};
+   return rememberHelloDoc(doc, slot);
+}
+
 function hello(refresh) {
    /*
-    *  First-read topology probe ({ hello: 1 }) on the session snapshot.
-    *  hello(true) re-probes and updates the cache (step-down / child session).
-    *  SERVER-49989: send hello, do not wrap isMaster; replies differ
-    *  (isWritablePrimary vs ismaster). hello exists on mongod >= 4.2
-    *  (floor is 4.4), so there is no isMaster fallback.
-    *  Never pass topologyVersion / maxAwaitTimeMS — that is awaitable
-    *  hello and blocks up to heartbeatFrequencyMS (10s) on a quiet node.
-    *  db.hello() stays a live shell command.
+    *  Shell-session hello. hello(true) re-probes the shell client.
+    *  A second Database uses helloOn or mdblib.for(handle).hello.
     */
-   if (refresh !== true && sessionSnapshot.helloDoc) return sessionSnapshot.helloDoc;
-   const doc = db.adminCommand({ "hello": 1 }) || {};
-   return rememberHelloDoc(doc);
+   return helloOn(null, refresh);
 }
 
 function hostNameFromHostPort(value) {
@@ -2316,26 +2383,31 @@ function atlasDeployment(helloDoc = {}, hostInfoDoc = {}, hostInfoError = null, 
    return { hostname, platform, isMongos, isAtlas, isSharedTier };
 }
 
-function sessionSnapshot() {
+function sessionSnapshot(handle) {
    /*
     *  First-read session facts: atlas platform, fCV, isSharded.
+    *  Stored on the Mongo client. No argument reads the shell db.
+    *  A Database argument reads that handle and does not assign db.
     *  hello (cached), then serverStatus({ wiredTiger: 1 }). Atlas shared-tier
     *  (atlasVersion or *.mongodb.net host, no wiredTiger, not isdbgrid)
     *  skips hostInfo / getParameter / listShards. Auto catalog still tries
     *  $listCatalog on that tier. hello() / serverVer() reuse helloDoc and
-    *  serverVerParsed. serverStatus gets the read preference from that hello.
-    *  A thrown hello falls through to primaryPreferred. hello msg isdbgrid
-    *  still means sharded when serverStatus is {ok:0} and listShards did
-    *  not return shards. proc unknown is not cached. Binary version prefers
-    *  serverStatus.version then the sidecar / db.version(); fCV falls back
-    *  to that binary (M0/Flex getParameter denial).
+    *  serverVerParsed on the shell client. serverStatus gets the read
+    *  preference from that hello. A thrown hello falls through to
+    *  primaryPreferred. hello msg isdbgrid still means sharded when
+    *  serverStatus is {ok:0} and listShards did not return shards. proc
+    *  unknown is not cached. Binary version prefers serverStatus.version
+    *  then the sidecar / db.version(); fCV falls back to that binary
+    *  (M0/Flex getParameter denial).
     */
-   if (sessionSnapshot.cached) return sessionSnapshot.cached;
+   const slot = sessionSlot(handle);
+   const target = databaseOf(handle);
+   if (slot.cached) return slot.cached;
 
-   let helloDoc = sessionSnapshot.helloDoc;
+   let helloDoc = slot.helloDoc;
    if (!helloDoc) {
       try {
-         helloDoc = hello() || {};
+         helloDoc = helloOn(target) || {};
       } catch (_) {
          helloDoc = {};
       }
@@ -2343,7 +2415,7 @@ function sessionSnapshot() {
    const helloMsg = helloDoc.msg || false;
    const statusReadPref = helloDoc.secondary ? 'secondaryPreferred' : 'primaryPreferred';
 
-   const ss = serverStatus({ "wiredTiger": 1 }, statusReadPref);
+   const ss = serverStatus({ "wiredTiger": 1 }, statusReadPref, target);
    const ssHost = (ss && typeof ss.host === 'string') ? ss.host : '';
    const looksSharedTier = !!(ss && ss.ok)
       && helloMsg !== 'isdbgrid'
@@ -2354,7 +2426,7 @@ function sessionSnapshot() {
    let hostInfoError = null;
    if (!looksSharedTier) {
       try {
-         hostInfoDoc = db.hostInfo() || {};
+         hostInfoDoc = target.hostInfo() || {};
       } catch (e) {
          hostInfoError = e;
          hostInfoDoc = {};
@@ -2366,18 +2438,18 @@ function sessionSnapshot() {
       "platform": atlasPlatform
    } = atlasDeployment(helloDoc, hostInfoDoc, hostInfoError, ss);
 
-   let serverVerParsed = sessionSnapshot.serverVerParsed
+   let serverVerParsed = slot.serverVerParsed
       || parseVer(ss && ss.version);
-   if (!serverVerParsed) serverVerParsed = parseVer(db.version());
-   rememberServerVerParsed(serverVerParsed);
-   rememberServerVerString((ss && ss.version) || formatParsedVer(serverVerParsed));
+   if (!serverVerParsed) serverVerParsed = parseVer(target.version());
+   rememberServerVerParsed(serverVerParsed, slot);
+   rememberServerVerString((ss && ss.version) || formatParsedVer(serverVerParsed), slot);
 
    let fcvParsed = serverVerParsed;
    let shardDocs = false;
    if (!looksSharedTier) {
       let fcvCmd = {};
       try {
-         fcvCmd = db.adminCommand({ "getParameter": 1, "featureCompatibilityVersion": 1 });
+         fcvCmd = target.adminCommand({ "getParameter": 1, "featureCompatibilityVersion": 1 });
       } catch (_) {
          fcvCmd.ok = 0;
       }
@@ -2385,7 +2457,7 @@ function sessionSnapshot() {
       const versionStr = (typeof raw === 'string') ? raw : raw && raw.version;
       fcvParsed = parseVer(versionStr) || serverVerParsed;
       try {
-         shardDocs = db.adminCommand({ "listShards": 1 }).shards;
+         shardDocs = target.adminCommand({ "listShards": 1 }).shards;
       } catch (_) {
          shardDocs = false;
       }
@@ -2407,7 +2479,7 @@ function sessionSnapshot() {
       atlasPlatform,
       fcvParsed,
       serverVerParsed,
-      "serverVerString": sessionSnapshot.serverVerString || formatParsedVer(serverVerParsed),
+      "serverVerString": slot.serverVerString || formatParsedVer(serverVerParsed),
       helloDoc,
       sharded,
       hostname,
@@ -2417,12 +2489,29 @@ function sessionSnapshot() {
    // A missed probe must not stick for the session. M0/Flex still caches:
    // proc is known and fCV falls back to the binary version.
    if (proc !== 'unknown') {
-      sessionSnapshot.cached = snap;
-      if (helloDoc && Object.keys(helloDoc).length) sessionSnapshot.helloDoc = helloDoc;
-      ensureServerFloor();
+      slot.cached = snap;
+      if (helloDoc && Object.keys(helloDoc).length) slot.helloDoc = helloDoc;
+      ensureServerFloor(slot);
    }
    return snap;
 }
+
+mdblib = {
+   for(handle) {
+      /*
+       *  Bound facade. hello, name, and snapshot close over this Database.
+       *  Does not assign the global db, open a client, or set read preference.
+       *  Shell adminCommand stays synchronous.
+       */
+      const target = databaseOf(handle);
+      return {
+         "db": target,
+         "hello": (refresh) => helloOn(target, refresh),
+         "name": () => target.getName(),
+         "snapshot": () => sessionSnapshot(target)
+      };
+   }
+};
 
 function isAtlasPlatform(type = null) {
    /*
@@ -2466,7 +2555,7 @@ function absorbServerStatusKeys(ss) {
    return grew;
 }
 
-function serverStatus(serverStatusOptions = {}, statusReadPref) {
+function serverStatus(serverStatusOptions = {}, statusReadPref, handle) {
    /*
     *  opt-in version of db.serverStatus().
     *  Second argument:
@@ -2477,8 +2566,11 @@ function serverStatus(serverStatusOptions = {}, statusReadPref) {
     *      connected member (autoCompact's poll).
     *  A thrown command returns { ok: 0, error } and does not throw.
     *  error is the caught value. Callers that already pass a read
-    *  preference are unchanged.
+    *  preference are unchanged. The third argument is a Database. Omitted,
+    *  the command uses the shell db. An omitted read preference still
+    *  calls the shell hello().
     */
+   const target = (handle && typeof handle.adminCommand === 'function') ? handle : db;
    let commandOptions;
    if (statusReadPref !== null) {
       let readPreference = statusReadPref;
@@ -2502,8 +2594,8 @@ function serverStatus(serverStatusOptions = {}, statusReadPref) {
    let serverStatusResults = {};
    try {
       serverStatusResults = commandOptions
-         ? db.adminCommand(command, commandOptions)
-         : db.adminCommand(command);
+         ? target.adminCommand(command, commandOptions)
+         : target.adminCommand(command);
       absorbServerStatusKeys(serverStatusResults);
    } catch (e) {
       serverStatusResults = { "ok": 0, "error": e };
