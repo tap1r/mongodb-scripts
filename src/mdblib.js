@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 /*
  *  Name: "mdblib.js"
- *  Version: "2.1.0"
+ *  Version: "2.2.0"
  *  Description: mongosh shell helper library
  *  Disclaimer: https://raw.githubusercontent.com/tap1r/mongodb-scripts/master/DISCLAIMER.md
  *  Authors: ["tap1r <luke.prochazka@gmail.com>"]
@@ -12,9 +12,11 @@
  *  This file is mongosh-only. TopologySnapshot.fromSession() lists cluster
  *  identity; materializeNodes({ depth }) gathers remotes via child Mongo()
  *  (no load of discovery.js). resolveOptions overlays JSONC then --eval.
- *  2.1.0: for(handle) also binds identity and scope. identity describes the
- *  handle. scope is dbStats on that database and is not stored on the
- *  snapshot. Both use shell commands. 2.0.0 binds hello, name, and snapshot.
+ *  2.2.0: for(handle) also binds serverVer, serverVerString, fCV, host, and
+ *  isSharded. They read that client's snapshot slot. Free serverVer(),
+ *  fCV(), and isSharded() stay the shell session. 2.1.0 binds identity
+ *  and scope on shell commands. scope is dbStats on that database and is
+ *  not stored on the snapshot. 2.0.0 binds hello, name, and snapshot.
  *  Free hello() and sessionSnapshot() stay the shell session. The snapshot
  *  is a WeakMap keyed by getMongo(). Tag mdblib-1.6.0 is the last one-slot
  *  library.
@@ -26,7 +28,7 @@
 if (typeof __lib === 'undefined') (
    __lib = {
       "name": "mdblib.js",
-      "version": "2.1.0"
+      "version": "2.2.0"
    });
 
 /*  Notes:
@@ -1434,7 +1436,8 @@ async function withChildSession(mongo, fn) {
     *  each Mongo client stays in the WeakMap, so this swap does not copy
     *  snapshot fields. The child entry starts cold. __collStatsOnMongos is
     *  still one global and is restored with db. materializeNodes uses this.
-    *  mdblib.for(handle) is the bound hello / name / snapshot facade.
+    *  mdblib.for(handle) binds hello, name, snapshot, identity, scope,
+    *  serverVer, fCV, and host for this Database.
     */
    const parentDb = db;
    const parentCollStats = __collStatsOnMongos;
@@ -1680,7 +1683,8 @@ class TopologySnapshot {
       /*
        *  Connect to advertised remotes and run gather(node) on each child
        *  session. Serial (global db via withChildSession). for(handle) binds
-       *  hello, name, and snapshot. Overlapping child gathers stay TABLED.
+       *  hello, name, snapshot, identity, scope, serverVer, fCV, and host.
+       *  Overlapping child gathers stay TABLED.
        *  Shared-tier /
        *  serverless / standalone are a no-op (M0/Flex compact/autoCompact
        *  cannot run; serverless has no replica seeds). Connecting node is
@@ -1971,11 +1975,20 @@ function isReplSet() {
    return typeof hello().hosts !== 'undefined';
 }
 
+function isShardedOn(handle) {
+   /*
+    *  True when this Database's client is a mongos. The flag lives on
+    *  that client's snapshot. No argument reads the shell db.
+    */
+   return sessionSnapshot(handle).sharded === true;
+}
+
 function isSharded() {
    /*
-    *  Determine if the current host is a mongos
+    *  Shell-session mongos check. A second Database uses
+    *  mdblib.for(handle).isSharded.
     */
-   return sessionSnapshot().sharded === true;
+   return isShardedOn(null);
 }
 
 function getDBNames(dbFilter = /^.+/) {
@@ -2175,13 +2188,14 @@ function formatParsedVer(parsed) {
    return `${parsed[0]}.${parsed[1]}.${parsed[2]}`;
 }
 
-function serverVerString() {
+function serverVerString(handle) {
    /*
     *  Cached binary version string (serverStatus.version / sidecar).
-    *  Empty when the snapshot has not run. Does not call db.version().
-    *  Reads the shell client's slot.
+    *  Empty when that slot has not stored one. Does not call version().
+    *  No argument reads the shell client's slot. A Database reads that
+    *  client's slot.
     */
-   const slot = sessionSlot();
+   const slot = sessionSlot(handle);
    if (slot.serverVerString) return slot.serverVerString;
    if (slot.cached && slot.cached.serverVerString) {
       slot.serverVerString = slot.cached.serverVerString;
@@ -2208,38 +2222,66 @@ function ensureServerFloor(slot) {
    }
 }
 
-function cachedServerVerParsed() {
-   const slot = sessionSlot();
+function cachedServerVerParsed(handle) {
+   const slot = sessionSlot(handle);
    if (slot.serverVerParsed) return slot.serverVerParsed;
    if (slot.cached && slot.cached.serverVerParsed) {
       slot.serverVerParsed = slot.cached.serverVerParsed;
       return slot.serverVerParsed;
    }
-   const parsed = parseVer(db.version());
+   const parsed = parseVer(databaseOf(handle).version());
    if (parsed) rememberServerVerString(formatParsedVer(parsed), slot);
    return rememberServerVerParsed(parsed, slot);
 }
 
-function serverVer(ver = false) {
+function serverVerOn(handle, ver = false) {
    /*
-    *  Server binary version. Predicate: serverVer(4.4) / serverVer(8).
-    *  Getter: numeric major.minor.patch with integer minors (2.10 ≠ 2.1).
-    *  First-read on the session snapshot (load() may fill the sidecar only).
+    *  Binary version for this Database's client. Predicate form passes
+    *  the floor (4.4, 8). Getter is major.minor.patch with integer minors
+    *  (2.10 ≠ 2.1). Uses the slot when the snapshot already stored it,
+    *  otherwise version() on that Database.
     */
-   const parsed = cachedServerVerParsed();
+   const parsed = cachedServerVerParsed(handle);
    if (ver === false) return parsed ? verNumber(parsed) : 0;
    return verAtLeast(parsed, ver);
 }
 
-function fCV(ver = false) { // Atlas M0/Flex: getParameter FCV restricted
+function serverVer(ver = false) {
    /*
-    *  Feature compatibility version from getParameter when present.
-    *  Prefer that document on mongos (do not require process == mongod).
-    *  Fall back to binary version when FCV is unavailable (M0/Flex by design).
+    *  Shell-session binary version. serverVer(4.4) / serverVer(8).
+    *  A second Database uses serverVerOn or mdblib.for(handle).serverVer.
     */
-   const parsed = sessionSnapshot().fcvParsed;
+   return serverVerOn(null, ver);
+}
+
+function fCVOn(handle, ver = false) { // Atlas M0/Flex: getParameter FCV restricted
+   /*
+    *  Feature compatibility version for this Database's client.
+    *  getParameter when present. On mongos that document wins (do not
+    *  require process == mongod). Unavailable FCV falls back to the
+    *  binary version (M0/Flex by design).
+    */
+   const parsed = sessionSnapshot(handle).fcvParsed;
    if (ver === false) return parsed ? verNumber(parsed) : 0;
    return verAtLeast(parsed, ver);
+}
+
+function fCV(ver = false) {
+   /*
+    *  Shell-session feature compatibility version.
+    *  A second Database uses fCVOn or mdblib.for(handle).fCV.
+    */
+   return fCVOn(null, ver);
+}
+
+function hostOn(handle) {
+   /*
+    *  Snapshot hostname for this Database's client. Sibling databases
+    *  share it. This is the string on the snapshot, not the hostInfo
+    *  document. hostInfo() stays the shell helper.
+    */
+   const snap = sessionSnapshot(handle) || {};
+   return snap.hostname == null ? '' : String(snap.hostname);
 }
 
 function shellVer(ver = false) {
@@ -2395,7 +2437,7 @@ function sessionSnapshot(handle) {
     *  (atlasVersion or *.mongodb.net host, no wiredTiger, not isdbgrid)
     *  skips hostInfo / getParameter / listShards. Auto catalog still tries
     *  $listCatalog on that tier. hello() / serverVer() reuse helloDoc and
-    *  serverVerParsed on the shell client. serverStatus gets the read
+    *  serverVerParsed on the client this call reads. serverStatus gets the read
     *  preference from that hello. A thrown hello falls through to
     *  primaryPreferred. hello msg isdbgrid still means sharded when
     *  serverStatus is {ok:0} and listShards did not return shards. proc
@@ -2562,6 +2604,7 @@ mdblib = {
        *  Does not assign the global db, open a client, or set read preference.
        *  Shell commands stay synchronous. identity and scope are not cached
        *  as a second snapshot. scope is not stored on the Mongo client.
+       *  serverVer, fCV, host, and isSharded read this client's slot.
        */
       const target = databaseOf(handle);
       return {
@@ -2570,7 +2613,12 @@ mdblib = {
          "name": () => target.getName(),
          "identity": () => identityOn(target),
          "snapshot": () => sessionSnapshot(target),
-         "scope": () => scopeOn(target)
+         "scope": () => scopeOn(target),
+         "serverVer": (ver) => serverVerOn(target, ver),
+         "serverVerString": () => serverVerString(target),
+         "fCV": (ver) => fCVOn(target, ver),
+         "host": () => hostOn(target),
+         "isSharded": () => isShardedOn(target)
       };
    },
    identity(handle) {

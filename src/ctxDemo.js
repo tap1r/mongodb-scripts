@@ -2,14 +2,14 @@
 (async() => {
    /*
     *  Name: "ctxDemo.js"
-    *  Version: "0.2.3"
+    *  Version: "0.2.4"
     *  Description: "demonstrates db injection after load() — lexical scope vs mdblib.for(db)"
     *  Disclaimer: "https://raw.githubusercontent.com/tap1r/mongodb-scripts/master/DISCLAIMER.md"
     *  Authors: ["tap1r <luke.prochazka@gmail.com>"]
     *  Roadmap: "https://raw.githubusercontent.com/tap1r/mongodb-scripts/master/ROADMAP.md" (required context)
     *
     *  Legacy archive line: v0.1.0 in legacy/mongo-shell is the frozen sketch
-    *  (it still falls back to isMaster). This live file is v0.2.3 on the
+    *  (it still falls back to isMaster). This live file is v0.2.4 on the
     *  mongosh line. See ROADMAP.md → ctxDemo.js.
     *
     *  Notes:
@@ -17,9 +17,10 @@
     *  - sections 0–7 use a stand-in library defined in this file
     *  - section 8 loads mdblib.js when for() is not already loaded, from
     *    $MDBLIB, ~/.mongodb, or the working directory. It prints pass or fail
-    *    for name, identity, the lexical trap, a shared snapshot, and scope
-    *    on the shell client. It does not throw. A missing file skips it.
-    *    An already loaded library is left in place
+    *    for name, identity, the lexical trap, a shared snapshot, scope,
+    *    serverVer, fCV, host, and isSharded on the shell client. It does
+    *    not throw. A missing file skips it. An already loaded library is
+    *    left in place
     *  - hello() only. No isMaster fallback (SERVER-49989; replies differ)
     *  - sibling getSiblingDB() handles share one Mongo client
     *  - a targeted context is a directConnection client to one hello.hosts
@@ -671,8 +672,8 @@
    banner('8. Real mdblib on the shell client');
    explain(`
    Use case: load mdblib.js and check name, identity, the lexical trap, a
-   shared snapshot, and scope on the shell client. parent and admin are
-   siblings. Read pass or fail on each line.
+   shared snapshot, scope, serverVer, fCV, and host on the shell client.
+   parent and admin are siblings. Read pass or fail on each line.
    Restriction: shell hello() and stats() stay synchronous, so this section
    does not repeat section 5. Section 5's overlap stays on the stand-in.
    A missing file skips the checks. An already loaded library stays loaded.
@@ -795,6 +796,78 @@
                   String(freeParent.value.me)
                );
             }
+         }
+
+         const hasSessionFacts = typeof parentFacade.serverVer === 'function'
+            && typeof adminFacade.serverVer === 'function'
+            && typeof parentFacade.fCV === 'function'
+            && typeof adminFacade.fCV === 'function'
+            && typeof parentFacade.host === 'function'
+            && typeof adminFacade.host === 'function'
+            && typeof parentFacade.isSharded === 'function'
+            && typeof parentFacade.serverVerString === 'function';
+         if (!hasSessionFacts) {
+            console.log('skip  this mdblib has for() and no serverVer(), fCV(), or host()');
+         } else {
+            const verParent = call(() => parentFacade.serverVer());
+            const verAdmin = call(() => adminFacade.serverVer());
+            const floor = call(() => parentFacade.serverVer(4.4));
+            const strParent = call(() => parentFacade.serverVerString());
+            const strAdmin = call(() => adminFacade.serverVerString());
+            const fcvParent = call(() => parentFacade.fCV());
+            const fcvAdmin = call(() => adminFacade.fCV());
+            const hostParent = call(() => parentFacade.host());
+            const hostAdmin = call(() => adminFacade.host());
+            const shardParent = call(() => parentFacade.isSharded());
+            const shardAdmin = call(() => adminFacade.isSharded());
+            check(
+               'for(parent).serverVer() is a version number',
+               verParent.ok && typeof verParent.value === 'number' && verParent.value > 0,
+               verParent.ok ? String(verParent.value) : verParent.error
+            );
+            check(
+               'for(admin).serverVer() matches the shell client',
+               verParent.ok && verAdmin.ok && verParent.value === verAdmin.value,
+               verAdmin.ok ? String(verAdmin.value) : verAdmin.error
+            );
+            check(
+               'for(parent).serverVer(4.4) meets the library floor',
+               floor.ok && floor.value === true,
+               floor.ok ? String(floor.value) : floor.error
+            );
+            check(
+               'serverVer strings match on the shell client',
+               strParent.ok && strAdmin.ok && !!strParent.value && strParent.value === strAdmin.value,
+               strParent.ok ? String(strParent.value) : strParent.error
+            );
+            check(
+               'for(admin).fCV() matches the shell client',
+               fcvParent.ok && fcvAdmin.ok
+                  && typeof fcvParent.value === 'number' && fcvParent.value > 0
+                  && fcvParent.value === fcvAdmin.value,
+               fcvParent.ok ? String(fcvParent.value) : fcvParent.error
+            );
+            check(
+               'for(admin).host() matches the shell client',
+               hostParent.ok && hostAdmin.ok && !!hostParent.value && hostParent.value === hostAdmin.value,
+               hostParent.ok ? String(hostParent.value) : hostParent.error
+            );
+            check(
+               'for(admin).isSharded() matches the shell client',
+               shardParent.ok && shardAdmin.ok && shardParent.value === shardAdmin.value,
+               shardParent.ok ? String(shardParent.value) : shardParent.error
+            );
+            let trappedVer = null;
+            (function shadowVer() {
+               const db = admin;
+               void db;
+               trappedVer = call(() => serverVer());
+            })();
+            check(
+               'serverVer() inside const db = admin still reads the shell client',
+               !!(trappedVer && trappedVer.ok && verParent.ok && trappedVer.value === verParent.value),
+               trappedVer && trappedVer.ok ? String(trappedVer.value) : (trappedVer && trappedVer.error)
+            );
          }
 
          if (typeof parentFacade.scope !== 'function' || typeof adminFacade.scope !== 'function') {
