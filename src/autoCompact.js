@@ -2,7 +2,7 @@
 (async() => {
    /*
     *  Name: "autoCompact.js"
-    *  Version: "1.4.0"
+    *  Version: "1.5.0"
     *  Description: "auto/background compaction (autoCompact command) with thread monitoring"
     *  Disclaimer: "https://raw.githubusercontent.com/tap1r/mongodb-scripts/master/DISCLAIMER.md"
     *  Authors: ["tap1r <luke.prochazka@gmail.com>"]
@@ -20,6 +20,11 @@
     *  - ident map finishes before autoCompact. Naming a file needs the internal action (collectionless $listCatalog) or, on that namespace, listIndexes (targeted $listCatalog) or collStats (wiredTiger.uri, indexDetails.*.uri). With that, the line prints as ns or ns.index; without it, the line stays collection-*.wt / index-*.wt. Built-in roles have neither listIndexes nor collStats on local.replset.* or on system.views, system.rollback.id, system.keys, system.preimages, and system.indexBuilds. Idents created during the pass refresh in the background
     *  - First-pass TTY bar: distinct catalog namespaces seen in WTCMPCT logs, over the initial catalog namespace count. Ramlog loss marks the count fuzzy (~). The bar is not a latch. Piped runs stay on the log lines.
     *  - Options: autoCompact-options.jsonc (cwd, --file dir, $MDBLIB, ~/.mongodb) then var options. Missing default is silent. Explicit var optionsFile. Do not declare options / optionsFile in this file. mdblib supplies resolveOptions, the ANSI console.log patch, MiniHud, hostNameFromHostPort, AutoFactor, serverStatus, and atlasDeployment.
+    *  - 1.5.0 publishes globalThis.__autoCompactLast. mongosh load() returns
+    *    true. The object is name, version, ok, bytesRecovered,
+    *    bytesRecoveredTotal, and error. discovery.js loads this file on the
+    *    pinned member. Notes, WTCMPCT lines, and the MiniHud stay quiet when
+    *    discovery.js is the CLI file. A direct --file run still prints.
     */
 
    // Usage: mongosh [direct host connection options] [--quiet] [--eval 'var options = { "autoCompact": true };'] [-f|--file] </path/to/>autoCompact.js
@@ -48,7 +53,7 @@
     *  We use 'var' to interoperate with mongosh's sloppy mode
     */
 
-   const __script = { "name": "autoCompact.js", "version": "1.4.0" };
+   const __script = { "name": "autoCompact.js", "version": "1.5.0" };
 
    if (typeof __lib === 'undefined') {
       /*
@@ -91,10 +96,10 @@
       seen.add(entry.ns);
       return seen.size !== before;
    }
-   function isAutoCompactCliFile() {
+   function cliScriptFiles() {
       /*
-       *  mongosh --file/-f (or positional *.js) targeting this script.
-       *  load() from a REPL or another --file is quiet.
+       *  mongosh --file/-f (or positional *.js) names. --eval values are
+       *  skipped so a quoted path is not a script.
        */
       const argv = (typeof process !== 'undefined' && Array.isArray(process.argv)) ? process.argv : [];
       const files = [];
@@ -112,10 +117,48 @@
          if (a.startsWith('--eval=') || a.startsWith('-')) continue;
          if (/\.(js|mongodb)$/i.test(a)) files.push(a);
       }
-      return files.some(f => /(^|[\\/])autoCompact\.js$/i.test(String(f)));
+      return files;
    }
+   function isAutoCompactCliFile() {
+      /*
+       *  This process was started as autoCompact.js. load() from a REPL
+       *  or another --file is not the CLI run.
+       */
+      return cliScriptFiles().some(f => /(^|[\\/])autoCompact\.js$/i.test(String(f)));
+   }
+   function isDiscoveryCaller() {
+      /*
+       *  discovery.js load()s this file per pinned member. That caller
+       *  keeps notes, WTCMPCT lines, and the MiniHud quiet.
+       */
+      if (isAutoCompactCliFile()) return false;
+      return cliScriptFiles().some(f => /(^|[\\/])discovery\.js$/i.test(String(f)));
+   }
+   const quiet = isDiscoveryCaller();
+   const talk = (...args) => { if (!quiet) console.log(...args); };
+   const errorText = (e) => {
+      if (e == null) return 'unknown error';
+      if (typeof e === 'string') return e;
+      if (typeof e.errmsg === 'string' && e.errmsg) return e.errmsg;
+      if (typeof e.message === 'string' && e.message) return e.message;
+      if (typeof e.error === 'string' && e.error) return e.error;
+      try { return JSON.stringify(e); } catch (_) { return String(e); }
+   };
+   const outcome = {
+      "name": __script.name,
+      "version": __script.version,
+      "ok": 0,
+      "bytesRecovered": null,
+      "bytesRecoveredTotal": null,
+      "error": null
+   };
+   const publish = (patch = {}) => {
+      Object.assign(outcome, patch);
+      if (typeof globalThis !== 'undefined') globalThis.__autoCompactLast = outcome;
+      return outcome;
+   };
    if (isAutoCompactCliFile()) {
-      console.log(`\n[yellow]#### Running script ${__script.name} v${__script.version} on shell v${version()}[/]\n`);
+      talk(`\n[yellow]#### Running script ${__script.name} v${__script.version} on shell v${version()}[/]\n`);
    }
 
    const SERVER_STATUS_WT_OPTS = { "wiredTiger": true };
@@ -204,11 +247,12 @@
       // this-pass delta vs process-lifetime cumulative recovered bytes
       const { 'bytesRecovered': endBytes = null } = getBackgroundCompact(true);
       if (endBytes == null) {
-         console.log('══════ [yellow]recovered bytes: unavailable[/] ══════');
-         return;
+         talk('══════ [yellow]recovered bytes: unavailable[/] ══════');
+         return { "bytesRecovered": null, "bytesRecoveredTotal": null };
       }
       const delta = startBytes != null ? endBytes - startBytes : endBytes;
-      console.log(`\n══════ [yellow]recovered[/] [blue]${scaled.format(delta)}[/] [yellow]this pass ([/][blue]${scaled.format(endBytes)}[/] [yellow]cumulative runtime)[/] ══════`);
+      talk(`\n══════ [yellow]recovered[/] [blue]${scaled.format(delta)}[/] [yellow]this pass ([/][blue]${scaled.format(endBytes)}[/] [yellow]cumulative runtime)[/] ══════`);
+      return { "bytesRecovered": delta, "bytesRecoveredTotal": endBytes };
    };
    const atlasPlatform = helloDoc => {
       /*
@@ -235,43 +279,43 @@
       try {
          helloDoc = db.hello();
       } catch(e) {
-         console.log('[red][ERROR] hello() failed:[/]', e);
-         return false;
+         talk('[red][ERROR] hello() failed:[/]', e);
+         return errorText(e);
       }
       if (helloDoc.msg === 'isdbgrid') {
-         console.log('[red][ERROR] autoCompact is not supported on mongos; connect directly to a mongod[/]');
-         return false;
+         talk('[red][ERROR] autoCompact is not supported on mongos; connect directly to a mongod[/]');
+         return 'autoCompact is not supported on mongos; connect directly to a mongod';
       }
       const atlas = atlasPlatform(helloDoc);
       if (atlas.error) {
-         console.log('[red][ERROR] serverStatus() failed:[/]', atlas.error);
-         return false;
+         talk('[red][ERROR] serverStatus() failed:[/]', atlas.error);
+         return errorText(atlas.error);
       }
       if (atlas.platform === 'sharedTier') {
-         console.log('[red][ERROR] autoCompact is not supported on Atlas M0 (Free) or Flex clusters[/] (https://www.mongodb.com/docs/atlas/unsupported-commands/)');
-         return false;
+         talk('[red][ERROR] autoCompact is not supported on Atlas M0 (Free) or Flex clusters[/] (https://www.mongodb.com/docs/atlas/unsupported-commands/)');
+         return 'autoCompact is not supported on Atlas M0 (Free) or Flex clusters';
       }
       if (atlas.platform === 'serverless') {
          // Atlas Serverless is deprecated/gone; keep the platform string
-         console.log('[red][ERROR] autoCompact is not supported on Atlas Serverless[/] (https://www.mongodb.com/docs/atlas/unsupported-commands/)');
-         return false;
+         talk('[red][ERROR] autoCompact is not supported on Atlas Serverless[/] (https://www.mongodb.com/docs/atlas/unsupported-commands/)');
+         return 'autoCompact is not supported on Atlas Serverless';
       }
       let major;
       try {
          major = parseInt(String(db.version()).split('.')[0], 10);
       } catch(e) {
-         console.log('[red][ERROR] db.version() failed:[/]', e);
-         return false;
+         talk('[red][ERROR] db.version() failed:[/]', e);
+         return errorText(e);
       }
       if (!Number.isFinite(major) || major < 8) {
-         console.log(`[red][ERROR] autoCompact requires MongoDB 8.0+; detected binary ${db.version()}[/]`);
-         return false;
+         talk(`[red][ERROR] autoCompact requires MongoDB 8.0+; detected binary ${db.version()}[/]`);
+         return `autoCompact requires MongoDB 8.0+; detected binary ${db.version()}`;
       }
       let engine, fcv;
       const engineStatus = memberServerStatus(SERVER_STATUS_ENGINE_OPTS);
       if (engineStatus.ok != 1) {
-         console.log('[red][ERROR] serverStatus() failed:[/]', engineStatus.error || engineStatus);
-         return false;
+         talk('[red][ERROR] serverStatus() failed:[/]', engineStatus.error || engineStatus);
+         return errorText(engineStatus.error || engineStatus);
       }
       ({
          'storageEngine': { 'name': engine } = {},
@@ -282,18 +326,18 @@
       const effectiveFcv = fcvVersion ?? db.version();
       const fcvMajor = parseInt(String(effectiveFcv).split('.')[0], 10);
       if (!Number.isFinite(fcvMajor) || fcvMajor < 8) {
-         console.log(`[red][ERROR] autoCompact requires FCV 8.0+; detected binary ${db.version()}, FCV ${effectiveFcv}[/]`);
-         return false;
+         talk(`[red][ERROR] autoCompact requires FCV 8.0+; detected binary ${db.version()}, FCV ${effectiveFcv}[/]`);
+         return `autoCompact requires FCV 8.0+; detected binary ${db.version()}, FCV ${effectiveFcv}`;
       }
       if (engine == null) {
-         console.log('[red][ERROR] autoCompact requires wiredTiger; storageEngine.name unavailable from serverStatus[/]');
-         return false;
+         talk('[red][ERROR] autoCompact requires wiredTiger; storageEngine.name unavailable from serverStatus[/]');
+         return 'autoCompact requires wiredTiger; storageEngine.name unavailable from serverStatus';
       }
       if (engine !== 'wiredTiger') {
-         console.log(`[red][ERROR] autoCompact requires wiredTiger; detected storage engine "${engine}"[/]`);
-         return false;
+         talk(`[red][ERROR] autoCompact requires wiredTiger; detected storage engine "${engine}"[/]`);
+         return `autoCompact requires wiredTiger; detected storage engine "${engine}"`;
       }
-      return true;
+      return null;
    };
    const identKey = name => {
       let s = String(name ?? '');
@@ -525,7 +569,7 @@
             } catch(e) {
                if (!cancelled) {
                   catalogOk = false;
-                  console.log('[red][WARN] $listCatalog() unavailable, WTCMPCT lines will show WT filenames:[/]', e);
+                  talk('[red][WARN] $listCatalog() unavailable, WTCMPCT lines will show WT filenames:[/]', e);
                }
             } finally {
                closeCursor(); // drop the collectionless cursor before targeted aggregates
@@ -594,7 +638,7 @@
          ({ "log": lines = [], "totalLinesWritten": totalLinesWritten } = db.adminCommand({ "getLog": "global" }));
       } catch(e) {
          if (!getLogWarned) {
-            console.log('[red][WARN] getLog() unavailable, relying on serverStatus WT file-visit counters:[/]', e);
+            talk('[red][WARN] getLog() unavailable, relying on serverStatus WT file-visit counters:[/]', e);
             getLogWarned = true;
          }
          return { "logs": [], "totalLinesWritten": null, "rawCount": 0 };
@@ -666,7 +710,8 @@
        */
       const resolveNs = nsResolver.resolve ?? (() => null);
       // throttleMs 0: getLog poll is 50ms; MiniHud's 100ms default would skip frames.
-      const hud = new MiniHud({ "enabled": true, "throttleMs": 0 });
+      // Discovery keeps the bar off. A non-TTY CLI run is already off inside MiniHud.
+      const hud = new MiniHud({ "enabled": !quiet, "throttleMs": 0 });
       const projectedNs = (typeof nsResolver.namespaceNames === 'function')
          ? nsResolver.namespaceNames()
          : null;
@@ -674,8 +719,9 @@
       let lastNs = '';
       let logFuzzy = false;
       const emit = (...args) => {
+         if (quiet) return;
          hud.clear();
-         console.log(...args);
+         talk(...args);
       };
       const paintNamespaces = () => {
          if (!projectedNs || firstPassDone) return;
@@ -778,24 +824,23 @@
 
       hud.clear();
       if (!runOnce) {
-         console.log('\n══════ [yellow]first pass complete; background compact thread left enabled (next walk ~24h)[/] ══════');
-         reportRecoveredBytes(startBytes);
-         return;
+         talk('\n══════ [yellow]first pass complete; background compact thread left enabled (next walk ~24h)[/] ══════');
+         return reportRecoveredBytes(startBytes);
       }
 
       // sizeStorer (and other latches) are last-file hints; the running bit clears after the file
       let running = getBackgroundCompact(true).running;
       if (running === true) {
-         console.log('\n══════ [yellow]last file done, waiting for background compact idle[/] ══════');
+         talk('\n══════ [yellow]last file done, waiting for background compact idle[/] ══════');
          running = await waitWhileRunning(running);
       }
       if (running === false) {
-         console.log('\n══════ [yellow]serverStatus: background compact thread idle[/] ══════');
+         talk('\n══════ [yellow]serverStatus: background compact thread idle[/] ══════');
       } else {
-         console.log('[red][ERROR] could not confirm background compact idle (serverStatus unavailable)[/]');
+         talk('[red][ERROR] could not confirm background compact idle (serverStatus unavailable)[/]');
       }
-      console.log('\n══════ [yellow]autoCompaction round complete[/] ══════');
-      reportRecoveredBytes(startBytes);
+      talk('\n══════ [yellow]autoCompaction round complete[/] ══════');
+      return reportRecoveredBytes(startBytes);
    };
 
    // Caller: var options = { ... } (--eval or REPL). Do not declare or assign it in this file.
@@ -811,8 +856,8 @@
       const msg = (__autoCompactResolved.warnings[0] && __autoCompactResolved.warnings[0].message)
          || __autoCompactResolved.error
          || 'options file failed';
-      console.log(`[red][ERROR][/] ${msg}`);
-      return;
+      talk(`[red][ERROR][/] ${msg}`);
+      return publish({ "ok": 0, "error": msg });
    }
    const userOptions = __autoCompactResolved.options;
    const cmd = {
@@ -822,72 +867,86 @@
       "comment": `Executed by ${__script.name} v${__script.version}`
    };
    const enable = cmd.autoCompact !== false;
-   if (!preflight()) return;
+   const why = preflight();
+   if (why) return publish({ "ok": 0, "error": why });
    const nsResolver = enable ? startNsResolver() : null;
+   let settled = false;
+   const finish = (patch) => {
+      settled = true;
+      return publish(patch);
+   };
+   const commandError = (ran) => (ran && ran.error) || 'autoCompact returned ok: 0';
    try {
       // mongod rejects autoCompact:true while WT still has background compact enabled.
       const replace = enable && getBackgroundCompact(true).running === true;
       if (enable) {
-         console.log(`[yellow][NOTE][/] [blue]autoCompact[/] is per mongod instance only, cluster and replSet compaction requires targeted command execution. In addition, autoCompact excludes the '[yellow]local.oplog.rs[/]' collection.`);
+         talk(`[yellow][NOTE][/] [blue]autoCompact[/] is per mongod instance only, cluster and replSet compaction requires targeted command execution. In addition, autoCompact excludes the '[yellow]local.oplog.rs[/]' collection.`);
       }
       const runCmd = cmdDoc => {
-         console.log(`[yellow]Executing shell command:[/]\n[blue]db.adminCommand(${EJSON.stringify(cmdDoc, null, 3)});[/]\n`);
+         talk(`[yellow]Executing shell command:[/]\n[blue]db.adminCommand(${EJSON.stringify(cmdDoc, null, 3)});[/]\n`);
          try {
             const result = db.adminCommand(cmdDoc);
             if (result?.ok !== 1) {
-               console.log('[red][ERROR] autoCompact failed:[/]', result);
-               return null;
+               talk('[red][ERROR] autoCompact failed:[/]', result);
+               return { "ok": 0, "error": (result && (result.errmsg || result.message)) || 'autoCompact returned ok: 0' };
             }
             return result;
          } catch(e) {
-            console.log('[red][ERROR] autoCompact failed:[/]', e);
-            return null;
+            talk('[red][ERROR] autoCompact failed:[/]', e);
+            return { "ok": 0, "error": errorText(e) };
          }
       };
       if (replace) {
          // Already enabled: autoCompact:false, wait unbounded for running bit to clear
          // (DISABLE_STATUS_MS progress notes), then re-issue cmd so user options take effect.
          // Wait is serverStatus 'background compact running' — not WTCMPCT quiet, not currentOp.
-         console.log('[yellow][NOTE][/] background compact already enabled; sending [blue]{ "autoCompact": false }[/], waiting for [blue]serverStatus[/] background compact running to clear, then re-enabling with the requested options.\n');
-         if (!runCmd({
+         talk('[yellow][NOTE][/] background compact already enabled; sending [blue]{ "autoCompact": false }[/], waiting for [blue]serverStatus[/] background compact running to clear, then re-enabling with the requested options.\n');
+         const disabled = runCmd({
             "autoCompact": false,
             "comment": `Executed by ${__script.name} v${__script.version}`
-         })) return;
+         });
+         if (disabled?.ok !== 1) return finish({ "ok": 0, "error": commandError(disabled) });
          let running = getBackgroundCompact(true).running;
          if (running === true) {
             // disable is queued; WT flips the enable bit after the current file compact is safe to stop
-            console.log('[yellow][NOTE][/] existing autoCompaction still in progress; waiting indefinitely for serverStatus background compact running to clear. CTRL+C to abort — if you do, re-run later so the new command options are applied.\n');
+            talk('[yellow][NOTE][/] existing autoCompaction still in progress; waiting indefinitely for serverStatus background compact running to clear. CTRL+C to abort — if you do, re-run later so the new command options are applied.\n');
             running = await waitWhileRunning(running, {
                onTick: elapsedMs => {
-                  console.log(`[yellow][NOTE][/] still waiting after ${Math.round(elapsedMs / 1000)}s (background compact running). CTRL+C to abort — you will need to re-run later to apply the new command options.`);
+                  talk(`[yellow][NOTE][/] still waiting after ${Math.round(elapsedMs / 1000)}s (background compact running). CTRL+C to abort — you will need to re-run later to apply the new command options.`);
                }
             });
          }
          if (running !== false) {
-            console.log('[red][ERROR] could not confirm background compact disabled (serverStatus unavailable)[/]');
-            return;
+            talk('[red][ERROR] could not confirm background compact disabled (serverStatus unavailable)[/]');
+            return finish({ "ok": 0, "error": 'could not confirm background compact disabled (serverStatus unavailable)' });
          }
-         console.log('══════ [yellow]serverStatus: background compact running is false; retrying with updated options[/] ══════\n');
+         talk('══════ [yellow]serverStatus: background compact running is false; retrying with updated options[/] ══════\n');
       }
       if (nsResolver) {
          await nsResolver.initialDone; // full initial $listCatalog before enable
          const denied = nsResolver.denied();
          if (denied > 0) {
             const noun = denied === 1 ? 'namespace lacks' : 'namespaces lack';
-            console.log(`[yellow][NOTE][/] ${denied} ${noun} listIndexes and collStats; those lines stay collection-*.wt / index-*.wt\n`);
+            talk(`[yellow][NOTE][/] ${denied} ${noun} listIndexes and collStats; those lines stay collection-*.wt / index-*.wt\n`);
          } else {
-            console.log('');
+            talk('');
          }
       }
       const ts = enable ? serverLocalTime() : null; // WTCMPCT watermark; exclusive start in getLogs
-      if (!runCmd(cmd)) return;
+      const ran = runCmd(cmd);
+      if (ran?.ok !== 1) return finish({ "ok": 0, "error": commandError(ran) });
       if (!enable) {
-         console.log('══════ [yellow]background compact thread disabled[/] ══════');
-         return;
+         talk('══════ [yellow]background compact thread disabled[/] ══════');
+         return finish({ "ok": 1, "error": null });
       }
-      await tailLogs(ts, nsResolver, cmd.runOnce === true);
+      const recovered = await tailLogs(ts, nsResolver, cmd.runOnce === true);
+      return finish({ "ok": 1, "error": null, ...(recovered || {}) });
+   } catch (e) {
+      talk('[red][ERROR] autoCompact failed:[/]', e);
+      return finish({ "ok": 0, "error": errorText(e) });
    } finally {
       nsResolver?.stop?.(); // cancel $listCatalog pump on every enable exit
+      if (!settled) publish({ "ok": 0, "error": outcome.error || 'autoCompact exited' });
    }
 })();
 
