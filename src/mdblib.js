@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 /*
  *  Name: "mdblib.js"
- *  Version: "2.4.0"
+ *  Version: "2.5.0"
  *  Description: mongosh shell helper library
  *  Disclaimer: https://raw.githubusercontent.com/tap1r/mongodb-scripts/master/DISCLAIMER.md
  *  Authors: ["tap1r <luke.prochazka@gmail.com>"]
@@ -12,7 +12,12 @@
  *  This file is mongosh-only. TopologySnapshot.fromSession() lists cluster
  *  identity; materializeNodes({ depth }) gathers remotes via child Mongo()
  *  (no load of discovery.js). resolveOptions overlays JSONC then --eval.
- *  2.4.0: for(handle) also binds databases, collections, and isReplSet.
+ *  2.5.0: for(handle) also binds listCatalog and catalog. listCatalog is
+ *  $listCatalog on that client. catalog is listCatalogSnapshot on that
+ *  client. Free $listCatalog() and listCatalogSnapshot() stay the shell
+ *  session. A bound catalog uses that client's hello for read preference
+ *  and that client's isSharded and serverVer in auto mode. 2.4.0: for(handle)
+ *  also binds databases, collections, and isReplSet.
  *  databases is listDatabases on that client. collections is
  *  listCollections on that Database. Free getDBNames() and
  *  fetchCollectionInfos() stay the shell session. 2.3.0 binds stats and
@@ -35,7 +40,7 @@
 if (typeof __lib === 'undefined') (
    __lib = {
       "name": "mdblib.js",
-      "version": "2.4.0"
+      "version": "2.5.0"
    });
 
 /*  Notes:
@@ -1444,8 +1449,8 @@ async function withChildSession(mongo, fn) {
     *  snapshot fields. The child entry starts cold. __collStatsOnMongos is
     *  still one global and is restored with db. materializeNodes uses this.
     *  mdblib.for(handle) binds hello, name, snapshot, identity, scope,
-    *  serverVer, fCV, host, stats, collStats, databases, and collections
-    *  for this Database.
+    *  serverVer, fCV, host, stats, collStats, databases, collections,
+    *  listCatalog, and catalog for this Database.
     */
    const parentDb = db;
    const parentCollStats = __collStatsOnMongos;
@@ -2627,7 +2632,8 @@ mdblib = {
        *  as a second snapshot. scope is not stored on the Mongo client.
        *  serverVer, fCV, host, and isSharded read this client's slot.
        *  stats and collStats run on this Database. databases lists that
-       *  client. collections lists this Database.
+       *  client. collections lists this Database. listCatalog and catalog
+       *  run on this client.
        */
       const target = databaseOf(handle);
       return {
@@ -2650,7 +2656,9 @@ mdblib = {
          "databases": (dbFilter) => getDBNames(dbFilter, target),
          "collections": (filter, options) => fetchCollectionInfos(
             target.getName(), filter, options, target
-         )
+         ),
+         "listCatalog": () => $listCatalog(target),
+         "catalog": (mode, opts) => listCatalogSnapshot(mode, opts, target)
       };
    },
    identity(handle) {
@@ -3460,13 +3468,15 @@ async function drainAggCursor(cursor) {
    return docs == null ? [] : [docs];
 }
 
-function catalogAggOptions(comment) {
+function catalogAggOptions(comment, handle) {
+   /*
+    *  Shell listings keep the global readPref. A Database uses that
+    *  client's hello.
+    */
    return {
       "cursor": { "batchSize": 1000 },
       "readConcern": { "level": "local" },
-      "readPreference": (typeof readPref !== 'undefined') ? readPref
-         : (hello().secondary) ? 'secondaryPreferred'
-            : 'primaryPreferred',
+      "readPreference": commandReadPreference(handle),
       "comment": comment || `run by ${__lib.name} catalog listing`
    };
 }
@@ -3576,10 +3586,12 @@ function catalogSnapshotResult(builder, entries = [], fallback = false, fallback
    };
 }
 
-async function $listCatalog() {
+async function $listCatalog(handle) {
    /*
     *  Collectionless $listCatalog on admin (6.0+). Best-effort; authz may deny.
     *  Returns normalised { db, name, type } rows, deduped by db+name.
+    *  No argument uses the shell client. A Database argument lists that
+    *  client. for(handle).listCatalog closes over it.
     */
    const pipeline = [
       { "$listCatalog": {} },
@@ -3597,19 +3609,22 @@ async function $listCatalog() {
          }
       }
    ];
+   const target = databaseOf(handle);
    const docs = await drainAggCursor(
-      db.getSiblingDB('admin').aggregate(pipeline, catalogAggOptions(
-         `run by ${__lib.name} $listCatalog`
+      target.getSiblingDB('admin').aggregate(pipeline, catalogAggOptions(
+         `run by ${__lib.name} $listCatalog`, handle
       ))
    );
    return dedupeCatalogEntries(docs.map(normalizeCatalogEntry).filter(Boolean));
 }
 
-async function $listClusterCatalog({ shards = false } = {}) {
+async function $listClusterCatalog({ shards = false } = {}, handle) {
    /*
     *  $listClusterCatalog on admin (8.0.10+). Unsupported/unstable; optional
     *  cluster-wide fast path. First stage; admin = all collections.
     *  shards:true adds the per-namespace owner list. Omit it otherwise.
+    *  The second argument is an optional Database. Omitted, the stage runs
+    *  on the shell client. for(handle).catalog closes over it.
     */
    const spec = {};
    if (shards) spec.shards = true;
@@ -3627,15 +3642,16 @@ async function $listClusterCatalog({ shards = false } = {}) {
       { "$listClusterCatalog": spec },
       { "$project": project }
    ];
+   const target = databaseOf(handle);
    const docs = await drainAggCursor(
-      db.getSiblingDB('admin').aggregate(pipeline, catalogAggOptions(
-         `run by ${__lib.name} $listClusterCatalog`
+      target.getSiblingDB('admin').aggregate(pipeline, catalogAggOptions(
+         `run by ${__lib.name} $listClusterCatalog`, handle
       ))
    );
    return dedupeCatalogEntries(docs.map(normalizeCatalogEntry).filter(Boolean));
 }
 
-async function listCatalogSnapshot(mode = 'auto', opts = {}) {
+async function listCatalogSnapshot(mode = 'auto', opts = {}, handle) {
    /*
     *  Whole-cluster namespace listing.
     *  mode: auto | legacy | listCatalog | listClusterCatalog.
@@ -3645,6 +3661,8 @@ async function listCatalogSnapshot(mode = 'auto', opts = {}) {
     *  opts.shards asks $listClusterCatalog for owners. The caller sets it
     *  only when those ids will be consumed. opts.skipCluster skips the stage
     *  when connectionStatus already lacks clusterMonitor.
+    *  No Database argument uses the shell client. A Database in the third
+    *  argument is the client. for(handle).catalog closes over it.
     */
    const requested = normalizeCatalogMode(mode);
    const wantShards = !!(opts && opts.shards);
@@ -3659,16 +3677,19 @@ async function listCatalogSnapshot(mode = 'auto', opts = {}) {
       return catalogSnapshotResult('legacy', [], true, 'connectionStatus lacks clusterMonitor');
    }
 
+   const bound = handle && typeof handle.adminCommand === 'function';
+   const sharded = bound ? isShardedOn(handle) : isSharded();
+   const verAt = (ver) => bound ? serverVerOn(handle, ver) : serverVer(ver);
    const tryCluster = !skipCluster && (
       requested === 'listClusterCatalog'
-      || (requested === 'auto' && isSharded() && serverVer('8.0.10'))
+      || (requested === 'auto' && sharded && verAt('8.0.10'))
    );
    const tryList = requested === 'listCatalog' || requested === 'auto';
 
    if (tryCluster) {
       try {
-         if (!serverVer('8.0.10')) throw new Error('requires MongoDB 8.0.10+');
-         const entries = await $listClusterCatalog({ "shards": wantShards });
+         if (!verAt('8.0.10')) throw new Error('requires MongoDB 8.0.10+');
+         const entries = await $listClusterCatalog({ "shards": wantShards }, handle);
          return catalogSnapshotResult('listClusterCatalog', entries, false);
       } catch (e) {
          if (requested === 'listClusterCatalog') {
@@ -3677,9 +3698,9 @@ async function listCatalogSnapshot(mode = 'auto', opts = {}) {
       }
    }
 
-   if (tryList && serverVer(6.0)) {
+   if (tryList && verAt(6.0)) {
       try {
-         const entries = await $listCatalog();
+         const entries = await $listCatalog(handle);
          return catalogSnapshotResult('listCatalog', entries, false);
       } catch (e) {
          return catalogSnapshotResult('legacy', [], true, commandErrorMessage(e));

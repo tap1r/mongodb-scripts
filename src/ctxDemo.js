@@ -2,14 +2,14 @@
 (async() => {
    /*
     *  Name: "ctxDemo.js"
-    *  Version: "0.2.6"
+    *  Version: "0.2.7"
     *  Description: "demonstrates db injection after load() — lexical scope vs mdblib.for(db)"
     *  Disclaimer: "https://raw.githubusercontent.com/tap1r/mongodb-scripts/master/DISCLAIMER.md"
     *  Authors: ["tap1r <luke.prochazka@gmail.com>"]
     *  Roadmap: "https://raw.githubusercontent.com/tap1r/mongodb-scripts/master/ROADMAP.md" (required context)
     *
     *  Legacy archive line: v0.1.0 in legacy/mongo-shell is the frozen sketch
-    *  (it still falls back to isMaster). This live file is v0.2.6 on the
+    *  (it still falls back to isMaster). This live file is v0.2.7 on the
     *  mongosh line. See ROADMAP.md → ctxDemo.js.
     *
     *  Notes:
@@ -18,9 +18,9 @@
     *  - section 8 loads mdblib.js when for() is not already loaded, from
     *    $MDBLIB, ~/.mongodb, or the working directory. It prints pass or fail
     *    for name, identity, the lexical trap, a shared snapshot, scope,
-    *    serverVer, fCV, host, isSharded, stats, collStats, databases, and
-    *    collections on the shell client. It does not throw. A missing file
-    *    skips it. An already loaded library is left in place
+    *    serverVer, fCV, host, isSharded, stats, collStats, databases,
+    *    collections, and catalog on the shell client. It does not throw.
+    *    A missing file skips it. An already loaded library is left in place
     *  - hello() only. No isMaster fallback (SERVER-49989; replies differ)
     *  - sibling getSiblingDB() handles share one Mongo client
     *  - a targeted context is a directConnection client to one hello.hosts
@@ -673,7 +673,7 @@
    explain(`
    Use case: load mdblib.js and check name, identity, the lexical trap, a
    shared snapshot, scope, serverVer, fCV, host, stats, collStats, databases,
-   and collections on the shell client.
+   collections, and catalog on the shell client.
    parent and admin are siblings. Read pass or fail on each line.
    Restriction: shell hello() and stats() stay synchronous, so this section
    does not repeat section 5. Section 5's overlap stays on the stand-in.
@@ -1081,6 +1081,75 @@
                   && (parent.getName() === 'admin' || !adminCols
                      || trappedCols.join('\n') !== adminCols.join('\n')),
                trappedColError || (trappedCols ? String(trappedCols.length) : 'no list')
+            );
+         }
+
+         if (typeof parentFacade.catalog !== 'function' || typeof adminFacade.catalog !== 'function') {
+            console.log('skip  this mdblib has for() and no catalog()');
+         } else {
+            function catalogKeys(snap) {
+               const entries = snap && Array.isArray(snap.entries) ? snap.entries : [];
+               return entries
+                  .map(entry => (entry && entry.db && entry.name) ? `${entry.db}.${entry.name}` : '')
+                  .filter(key => key)
+                  .sort();
+            }
+            let parentCat = null;
+            let adminCat = null;
+            let parentCatError = null;
+            let adminCatError = null;
+            try {
+               parentCat = await parentFacade.catalog();
+            } catch (e) {
+               parentCatError = scrub(e && (e.errmsg || e.message) || e);
+            }
+            try {
+               adminCat = await adminFacade.catalog();
+            } catch (e) {
+               adminCatError = scrub(e && (e.errmsg || e.message) || e);
+            }
+            const parentBuilder = parentCat && parentCat.builder;
+            const adminBuilder = adminCat && adminCat.builder;
+            check(
+               'parent and admin catalog() use the same builder',
+               !parentCatError && !adminCatError && !!parentBuilder && parentBuilder === adminBuilder,
+               parentCatError || adminCatError || `${parentBuilder} / ${adminBuilder}`
+            );
+            const parentKeys = catalogKeys(parentCat);
+            const adminKeys = catalogKeys(adminCat);
+            check(
+               'parent and admin catalog() list the same namespaces',
+               !parentCatError && !adminCatError
+                  && parentKeys.join('\n') === adminKeys.join('\n'),
+               parentCatError || adminCatError || String(parentKeys.length)
+            );
+            const verGate = call(() => parentFacade.serverVer('8.0'));
+            const hidesSystem = verGate.ok && verGate.value === true;
+            if (parentBuilder && parentBuilder !== 'legacy' && !hidesSystem) {
+               check(
+                  'catalog() includes admin.system.version',
+                  parentKeys.indexOf('admin.system.version') !== -1,
+                  parentBuilder
+               );
+            }
+            let trappedCat = null;
+            let trappedCatError = null;
+            try {
+               trappedCat = await (async function shadowCatalog() {
+                  const db = admin;
+                  void db;
+                  return listCatalogSnapshot();
+               })();
+            } catch (e) {
+               trappedCatError = scrub(e && (e.errmsg || e.message) || e);
+            }
+            const trappedBuilder = trappedCat && trappedCat.builder;
+            const trappedKeys = catalogKeys(trappedCat);
+            check(
+               'listCatalogSnapshot() inside const db = admin still reads the shell client',
+               !trappedCatError && trappedBuilder === parentBuilder
+                  && trappedKeys.join('\n') === parentKeys.join('\n'),
+               trappedCatError || `${trappedBuilder} / ${trappedKeys.length}`
             );
          }
 
