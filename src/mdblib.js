@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 /*
  *  Name: "mdblib.js"
- *  Version: "2.9.0"
+ *  Version: "2.10.0"
  *  Description: mongosh shell helper library
  *  Disclaimer: https://raw.githubusercontent.com/tap1r/mongodb-scripts/master/DISCLAIMER.md
  *  Authors: ["tap1r <luke.prochazka@gmail.com>"]
@@ -12,7 +12,10 @@
  *  This file is mongosh-only. TopologySnapshot.fromSession() lists cluster
  *  identity; materializeNodes({ depth }) gathers remotes via child Mongo()
  *  (no load of discovery.js). resolveOptions overlays JSONC then --eval.
- *  2.9.0: for(handle) also binds isAtlasPlatform. No type returns that
+ *  2.10.0: for(handle) also binds pid and nonce. Each is cached on that
+ *  client's session slot. A denied serverStatus still stores one fallback
+ *  integer for that slot. The pid and nonce globals stay first-read shell
+ *  values. 2.9.0: for(handle) also binds isAtlasPlatform. No type returns that
  *  client's platform, or false when it is not Atlas. A type returns
  *  whether the platform equals that string. Free isAtlasPlatform() stays
  *  the shell session. 2.8.0: for(handle) also binds serverStatus. An omitted
@@ -53,7 +56,7 @@
 if (typeof __lib === 'undefined') (
    __lib = {
       "name": "mdblib.js",
-      "version": "2.9.0"
+      "version": "2.10.0"
    });
 
 /*  Notes:
@@ -63,7 +66,9 @@ if (typeof __lib === 'undefined') (
  *  - bsonMax, maxMessageSizeBytes, maxWriteBatchSize, pid, and nonce are
  *    first-read globals. load() does not call hello, serverStatus, or
  *    features for them. One hello() fills the BSON limits. fuzzer reads
- *    bsonMax and maxMessageSizeBytes.
+ *    bsonMax and maxMessageSizeBytes. for(handle).pid and for(handle).nonce
+ *    read that client and cache on its session slot. A denied serverStatus
+ *    stores one fallback integer on that slot.
  *  - Session snapshot (first read): atlas platform, fCV, and isSharded share
  *    one hello / hostInfo / serverStatus / listShards / getParameter.
  *    hello() and serverVer() are first-read on that snapshot (helloDoc,
@@ -794,25 +799,44 @@ function bsonLimits() {
    return bsonLimits.cached;
 }
 
-function shellPid() {
-   const status = serverStatus();
+function shellPid(handle) {
+   /*
+    *  Process id for this client. No argument uses the shell serverStatus.
+    *  A Database argument reads that client. for(handle).pid closes over it.
+    *  The value is cached on the session slot. A denied serverStatus stores
+    *  one fallback integer for that slot.
+    */
+   const slot = sessionSlot(handle);
+   if (slot.shellPid != null) return slot.shellPid;
+   const bound = handle && typeof handle.adminCommand === 'function';
+   const status = bound ? serverStatus({}, undefined, handle) : serverStatus();
    const n = (status && status.ok) ? +status.pid : NaN;
-   return Number.isFinite(n) ? n : $getRandInt(0, 99999);
+   slot.shellPid = Number.isFinite(n) ? n : $getRandInt(0, 99999);
+   return slot.shellPid;
 }
 
-function shellNonce() {
+function shellNonce(handle) {
    /*
     *  Same mix as before. A missing oidMachine or a denied features command
     *  falls back to the pid so a read does not throw the shell.
+    *  No argument uses the shell client and the shell pid global.
+    *  A Database argument reads that client. for(handle).nonce closes over it.
+    *  The value is cached on the session slot.
     */
+   const slot = sessionSlot(handle);
+   if (slot.shellNonce != null) return slot.shellNonce;
+   const bound = handle && typeof handle.adminCommand === 'function';
+   const target = databaseOf(handle);
    let machine = '';
    try {
-      const features = db.adminCommand({ "features": 1 });
+      const features = target.adminCommand({ "features": 1 });
       if (features && features.oidMachine != null) machine = String(features.oidMachine);
    } catch (_) {
       machine = '';
    }
-   return (+(machine + String(pid))).toString(16).substring(0, 10);
+   const n = bound ? shellPid(handle) : pid;
+   slot.shellNonce = (+(machine + String(n))).toString(16).substring(0, 10);
+   return slot.shellNonce;
 }
 
 function installLazyGlobal(name, read) {
@@ -1463,7 +1487,7 @@ async function withChildSession(mongo, fn) {
     *  still one global and is restored with db. materializeNodes uses this.
     *  mdblib.for(handle) binds hello, name, snapshot, identity, scope,
     *  serverVer, fCV, host, hostInfo, serverCmdLineOpts, serverStatus,
-    *  isAtlasPlatform, stats, collStats,
+    *  isAtlasPlatform, pid, nonce, stats, collStats,
     *  databases, collections, listCatalog, and catalog for this Database.
     */
    const parentDb = db;
@@ -2147,7 +2171,9 @@ function blankSession() {
       "cached": null,
       "helloDoc": null,
       "serverVerParsed": null,
-      "serverVerString": null
+      "serverVerString": null,
+      "shellPid": null,
+      "shellNonce": null
    };
 }
 
@@ -2665,7 +2691,8 @@ mdblib = {
        *  serverVer, fCV, host, and isSharded read this client's slot.
        *  hostInfo is the full document on this client. serverCmdLineOpts is
        *  that client's command document. serverStatus runs on this client.
-       *  isAtlasPlatform reads this client's snapshot slot. stats and collStats
+       *  isAtlasPlatform reads this client's snapshot slot. pid and nonce
+       *  are cached on this client's slot. stats and collStats
        *  run on this Database. databases lists that
        *  client. collections lists this Database. listCatalog and catalog
        *  run on this client.
@@ -2686,6 +2713,8 @@ mdblib = {
          "serverCmdLineOpts": () => serverCmdLineOpts(target),
          "serverStatus": (opts, readPref) => serverStatus(opts, readPref, target),
          "isAtlasPlatform": (type) => isAtlasPlatform(type, target),
+         "pid": () => shellPid(target),
+         "nonce": () => shellNonce(target),
          "isSharded": () => isShardedOn(target),
          "stats": (dbName) => $stats(dbName, target),
          "collStats": (collName, owningShardCache) => $collStats(

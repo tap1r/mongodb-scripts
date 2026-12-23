@@ -2,14 +2,14 @@
 (async() => {
    /*
     *  Name: "ctxDemo.js"
-    *  Version: "0.2.12"
+    *  Version: "0.2.13"
     *  Description: "demonstrates db injection after load() — lexical scope vs mdblib.for(db)"
     *  Disclaimer: "https://raw.githubusercontent.com/tap1r/mongodb-scripts/master/DISCLAIMER.md"
     *  Authors: ["tap1r <luke.prochazka@gmail.com>"]
     *  Roadmap: "https://raw.githubusercontent.com/tap1r/mongodb-scripts/master/ROADMAP.md" (required context)
     *
     *  Legacy archive line: v0.1.0 in legacy/mongo-shell is the frozen sketch
-    *  (it still falls back to isMaster). This live file is v0.2.12 on the
+    *  (it still falls back to isMaster). This live file is v0.2.13 on the
     *  mongosh line. See ROADMAP.md → ctxDemo.js.
     *
     *  Notes:
@@ -19,8 +19,8 @@
     *    $MDBLIB, ~/.mongodb, or the working directory. It prints pass or fail
     *    for name, identity, the lexical trap, a shared snapshot, scope,
     *    serverVer, fCV, host, hostInfo, serverCmdLineOpts, serverStatus,
-    *    isAtlasPlatform, isSharded, stats, collStats, databases, collections,
-    *    and catalog on the shell client. On a shared tier a hidden admin
+    *    isAtlasPlatform, pid, nonce, isSharded, stats, collStats, databases,
+    *    collections, and catalog on the shell client. On a shared tier a hidden admin
     *    or system.version passes when the siblings agree.
     *    It does not throw. A missing file skips it. An already loaded
     *    library is left in place
@@ -676,8 +676,8 @@
    explain(`
    Use case: load mdblib.js and check name, identity, the lexical trap, a
    shared snapshot, scope, serverVer, fCV, host, hostInfo, serverCmdLineOpts,
-   serverStatus, isAtlasPlatform, stats, collStats, databases, collections,
-   and catalog on the shell client.
+   serverStatus, isAtlasPlatform, pid, nonce, stats, collStats, databases,
+   collections, and catalog on the shell client.
    parent and admin are siblings. Read pass or fail on each line.
    Restriction: shell hello() and stats() stay synchronous, so this section
    does not repeat section 5. Section 5's overlap stays on the stand-in.
@@ -1019,6 +1019,52 @@
                'isAtlasPlatform() inside const db = admin still reads the shell client',
                !!(trappedPlat && trappedPlat.ok && platParent.ok && trappedPlat.value === platParent.value),
                trappedPlat && trappedPlat.ok ? String(trappedPlat.value) : (trappedPlat && trappedPlat.error)
+            );
+         }
+
+         if (typeof parentFacade.pid !== 'function' || typeof adminFacade.pid !== 'function'
+            || typeof parentFacade.nonce !== 'function' || typeof adminFacade.nonce !== 'function') {
+            console.log('skip  this mdblib has for() and no pid() or nonce()');
+         } else {
+            const pidParent = call(() => parentFacade.pid());
+            const pidAdmin = call(() => adminFacade.pid());
+            const pidSame = pidParent.ok && pidAdmin.ok
+               && Number.isFinite(pidParent.value) && pidParent.value === pidAdmin.value;
+            check(
+               'parent and admin pid() share a process id',
+               pidSame,
+               pidSame ? 'match' : 'differ'
+            );
+            const nonceParent = call(() => parentFacade.nonce());
+            const nonceAdmin = call(() => adminFacade.nonce());
+            const nonceSame = nonceParent.ok && nonceAdmin.ok
+               && !!nonceParent.value && nonceParent.value === nonceAdmin.value;
+            check(
+               'parent and admin nonce() share a nonce',
+               nonceSame,
+               nonceSame ? 'match' : 'differ'
+            );
+            let trappedPid = null;
+            let trappedNonce = null;
+            (function shadowShellId() {
+               const db = admin;
+               void db;
+               trappedPid = call(() => shellPid());
+               trappedNonce = call(() => shellNonce());
+            })();
+            check(
+               'shellPid() inside const db = admin still reads the shell client',
+               !!(trappedPid && trappedPid.ok && pidSame && trappedPid.value === pidParent.value),
+               trappedPid && trappedPid.ok
+                  ? (trappedPid.value === pidParent.value ? 'match' : 'differ')
+                  : (trappedPid && trappedPid.error)
+            );
+            check(
+               'shellNonce() inside const db = admin still reads the shell client',
+               !!(trappedNonce && trappedNonce.ok && nonceSame && trappedNonce.value === nonceParent.value),
+               trappedNonce && trappedNonce.ok
+                  ? (trappedNonce.value === nonceParent.value ? 'match' : 'differ')
+                  : (trappedNonce && trappedNonce.error)
             );
          }
 
