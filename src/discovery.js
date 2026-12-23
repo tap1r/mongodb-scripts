@@ -2,7 +2,7 @@
 (async() => {
    /*
     *  Name: "discovery.js"
-    *  Version: "0.5.0"
+    *  Version: "0.6.0"
     *  Description: "Topology discovery and a named per-member command"
     *  Disclaimer: "https://raw.githubusercontent.com/tap1r/mongodb-scripts/master/DISCLAIMER.md"
     *  Authors: ["tap1r <luke.prochazka@gmail.com>"]
@@ -23,6 +23,10 @@
     *  - only supports driver URI parameters, some driver options may not be supported
     *  - WARNING: debugging may leak credentials
     *
+    *  0.6.0 loads autoCompact.js for the autoCompact command. The script
+    *  publishes __autoCompactLast. Notes, WTCMPCT lines, and the MiniHud
+    *  stay quiet. The in-file autoCompact stub is not the command. compact
+    *  stays the in-file stub. A failed member keeps the payload and ok false.
     *  0.5.0 classifies standalone and loadBalanced. A standalone is a
     *  successful hello with no setName: one direct member, hello().me,
     *  or the parent URI host when me is absent. A failed hello stays on
@@ -37,7 +41,6 @@
     *  member. Named stubs stay fn(db). The hello warning uses
     *  session.hello(true) and stores that hello on the member's slot.
     *  A script that reads free db still runs under the global swap.
-    *  load() of autoCompact.js stays TBA.
     *  0.3.3 accepts a function as `command`. Discovery calls it with the
     *  pinned db, one member at a time. Use that argument. A named function
     *  is reported under its name. An anonymous function is reported as
@@ -46,8 +49,8 @@
     *  the shell db, still waits on for(db).
     *  0.3.2 selects the per-member job with `command`. The default is
     *  memberHello. --eval 'var command = "whatsmyuri"'. The other names
-    *  call the in-file stubs. autoCompact and compact do not load those
-    *  scripts. An unknown name throws before the walk.
+    *  call the in-file stubs. compact does not load compact.js. An unknown
+    *  name throws before the walk.
     *  0.3.1 walks topology.members serially, direct to each mongod,
     *  secondaries and hidden members first. The example job is
     *  memberHello.js: a hello identity, no topology walk. The member
@@ -56,9 +59,6 @@
     *  topology walk.
     *
     *  TBA:
-    *  - load() of a real script such as autoCompact.js. mdblib.for(handle)
-    *    covers hello, name, and snapshot. A loaded script that reads free
-    *    db still runs under the global swap.
     *  - Add support for arbiters as targets
     *  - Execute shards in parallel, serial per shard
     *  - Execute tasks in a limited pool
@@ -91,7 +91,8 @@
 
    // command names: memberHello (default), whatsmyuri, autoCompact, compact,
    // dbList, appendOplogNote, shardingState, memberCmd, mongosCmd, shardCmd,
-   // csrsCmd, csrsHostCmd. autoCompact and compact are the in-file stubs.
+   // csrsCmd, csrsHostCmd. autoCompact loads autoCompact.js. compact is
+   // the in-file stub.
 
    function parseReplSetHosts(hostString) {
       const { setName = null, seedList = null } = /^(?<setName>[^/]+)\/(?<seedList>.+)$/.exec(hostString)?.groups || {};
@@ -894,19 +895,24 @@
       return rows.map(row => row.member);
    }
 
-   function readMemberHello(loaded) {
+   const SCRIPT_COMMANDS = {
+      "memberHello": { "file": "memberHello.js", "slot": "__memberHelloLast" },
+      "autoCompact": { "file": "autoCompact.js", "slot": "__autoCompactLast" }
+   };
+
+   function readScriptResult(loaded, slot) {
       /*
-       *  mongosh load() returns true. memberHello.js publishes the identity
-       *  on globalThis because an async IIFE is strict.
+       *  mongosh load() returns true. The script publishes on globalThis
+       *  because an async IIFE is strict.
        */
       if (loaded && typeof loaded === 'object') return loaded;
-      const published = (typeof globalThis !== 'undefined') ? globalThis.__memberHelloLast : undefined;
+      const published = (typeof globalThis !== 'undefined' && slot) ? globalThis[slot] : undefined;
       if (published && typeof published === 'object') return published;
       return null;
    }
 
-   function clearMemberHello() {
-      if (typeof globalThis !== 'undefined') globalThis.__memberHelloLast = undefined;
+   function clearScriptResult(slot) {
+      if (typeof globalThis !== 'undefined' && slot) globalThis[slot] = undefined;
    }
 
    function memberResult(member, ok, payload, warnings, error) {
@@ -948,10 +954,13 @@
       }
       const name = (typeof value === 'string' && value.trim()) ? value.trim() : 'memberHello';
       const resolved = resolveCommand(name);
+      const script = SCRIPT_COMMANDS[resolved.name] || null;
       return {
-         "kind": resolved.name === 'memberHello' ? 'script' : 'fn',
+         "kind": script ? 'script' : 'fn',
          "name": resolved.name,
-         "fn": resolved.fn
+         "fn": resolved.fn,
+         "file": script ? script.file : '',
+         "slot": script ? script.slot : ''
       };
    }
 
@@ -959,7 +968,7 @@
       return {
          "memberHello": null,
          "whatsmyuri": whatsmyuri,
-         "autoCompact": autoCompact,
+         "autoCompact": null,
          "compact": compact,
          "dbList": dbList,
          "appendOplogNote": appendOplogNote,
@@ -989,9 +998,13 @@
    function finishMember(member, spec, payload, warnings) {
       if (spec.kind === 'script') {
          if (!payload || typeof payload !== 'object') {
-            return memberResult(member, false, null, warnings, 'memberHello.js returned no result');
+            return memberResult(member, false, null, warnings, `${spec.file || spec.name} returned no result`);
          }
          const contractWarnings = Array.isArray(payload.warnings) ? payload.warnings : [];
+         if (commandRejected(payload)) {
+            const message = payload.error || payload.errmsg || payload.message || `${spec.name} returned ok: 0`;
+            return memberResult(member, false, payload, warnings.concat(contractWarnings), String(message));
+         }
          return memberResult(member, true, payload, warnings.concat(contractWarnings), null);
       }
       if (payload == null) {
@@ -1017,10 +1030,10 @@
          warnings.push({ "code": 'hello', "message": errorText(e) });
       }
       if (spec.kind === 'script') {
-         clearMemberHello();
+         clearScriptResult(spec.slot);
          const loaded = await load(scriptPath);
-         const identity = readMemberHello(loaded);
-         clearMemberHello();
+         const identity = readScriptResult(loaded, spec.slot);
+         clearScriptResult(spec.slot);
          return identity;
       }
       if (spec.kind === 'user') return await spec.fn(db, session);
@@ -1082,7 +1095,7 @@
        *  An unknown command throws before any connection.
        */
       const spec = commandSpec();
-      const scriptPath = spec.kind === 'script' ? findScript('memberHello.js') : '';
+      const scriptPath = spec.kind === 'script' ? findScript(spec.file) : '';
       const topology = discoverTopology();
       const members = await orderDataMembers(topology.members);
       const results = { "members": [] };
