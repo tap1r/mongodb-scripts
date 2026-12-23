@@ -2,14 +2,14 @@
 (async() => {
    /*
     *  Name: "ctxDemo.js"
-    *  Version: "0.2.11"
+    *  Version: "0.2.12"
     *  Description: "demonstrates db injection after load() — lexical scope vs mdblib.for(db)"
     *  Disclaimer: "https://raw.githubusercontent.com/tap1r/mongodb-scripts/master/DISCLAIMER.md"
     *  Authors: ["tap1r <luke.prochazka@gmail.com>"]
     *  Roadmap: "https://raw.githubusercontent.com/tap1r/mongodb-scripts/master/ROADMAP.md" (required context)
     *
     *  Legacy archive line: v0.1.0 in legacy/mongo-shell is the frozen sketch
-    *  (it still falls back to isMaster). This live file is v0.2.11 on the
+    *  (it still falls back to isMaster). This live file is v0.2.12 on the
     *  mongosh line. See ROADMAP.md → ctxDemo.js.
     *
     *  Notes:
@@ -19,9 +19,9 @@
     *    $MDBLIB, ~/.mongodb, or the working directory. It prints pass or fail
     *    for name, identity, the lexical trap, a shared snapshot, scope,
     *    serverVer, fCV, host, hostInfo, serverCmdLineOpts, serverStatus,
-    *    isSharded, stats, collStats, databases, collections, and catalog on the
-    *    shell client. On a shared tier a hidden admin or system.version
-    *    passes when the siblings agree.
+    *    isAtlasPlatform, isSharded, stats, collStats, databases, collections,
+    *    and catalog on the shell client. On a shared tier a hidden admin
+    *    or system.version passes when the siblings agree.
     *    It does not throw. A missing file skips it. An already loaded
     *    library is left in place
     *  - hello() only. No isMaster fallback (SERVER-49989; replies differ)
@@ -676,8 +676,8 @@
    explain(`
    Use case: load mdblib.js and check name, identity, the lexical trap, a
    shared snapshot, scope, serverVer, fCV, host, hostInfo, serverCmdLineOpts,
-   serverStatus, stats, collStats, databases, collections, and catalog on the
-   shell client.
+   serverStatus, isAtlasPlatform, stats, collStats, databases, collections,
+   and catalog on the shell client.
    parent and admin are siblings. Read pass or fail on each line.
    Restriction: shell hello() and stats() stay synchronous, so this section
    does not repeat section 5. Section 5's overlap stays on the stand-in.
@@ -984,6 +984,41 @@
                trappedStatus && trappedStatus.ok
                   ? (trappedDenied ? 'denied' : trappedProc)
                   : (trappedStatus && trappedStatus.error)
+            );
+         }
+
+         if (typeof parentFacade.isAtlasPlatform !== 'function' || typeof adminFacade.isAtlasPlatform !== 'function') {
+            console.log('skip  this mdblib has for() and no isAtlasPlatform()');
+         } else {
+            const platParent = call(() => parentFacade.isAtlasPlatform());
+            const platAdmin = call(() => adminFacade.isAtlasPlatform());
+            const platSame = platParent.ok && platAdmin.ok && platParent.value === platAdmin.value;
+            const platErr = [platParent.error, platAdmin.error].filter(Boolean).join('; ');
+            check(
+               'parent and admin isAtlasPlatform() share a platform',
+               platSame,
+               platSame ? String(platParent.value) : (platErr || 'differ')
+            );
+            const predParent = call(() => parentFacade.isAtlasPlatform('sharedTier'));
+            const predAdmin = call(() => adminFacade.isAtlasPlatform('sharedTier'));
+            const expectShared = platParent.ok && platParent.value === 'sharedTier';
+            check(
+               'isAtlasPlatform(sharedTier) matches the platform',
+               predParent.ok && predAdmin.ok
+                  && predParent.value === expectShared
+                  && predAdmin.value === expectShared,
+               predParent.ok ? String(predParent.value) : (predParent.error || predAdmin.error)
+            );
+            let trappedPlat = null;
+            (function shadowPlatform() {
+               const db = admin;
+               void db;
+               trappedPlat = call(() => isAtlasPlatform());
+            })();
+            check(
+               'isAtlasPlatform() inside const db = admin still reads the shell client',
+               !!(trappedPlat && trappedPlat.ok && platParent.ok && trappedPlat.value === platParent.value),
+               trappedPlat && trappedPlat.ok ? String(trappedPlat.value) : (trappedPlat && trappedPlat.error)
             );
          }
 

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 /*
  *  Name: "mdblib.js"
- *  Version: "2.8.0"
+ *  Version: "2.9.0"
  *  Description: mongosh shell helper library
  *  Disclaimer: https://raw.githubusercontent.com/tap1r/mongodb-scripts/master/DISCLAIMER.md
  *  Authors: ["tap1r <luke.prochazka@gmail.com>"]
@@ -12,7 +12,11 @@
  *  This file is mongosh-only. TopologySnapshot.fromSession() lists cluster
  *  identity; materializeNodes({ depth }) gathers remotes via child Mongo()
  *  (no load of discovery.js). resolveOptions overlays JSONC then --eval.
- *  2.8.0: for(handle) also binds serverStatus. An omitted read preference
+ *  2.9.0: for(handle) also binds isAtlasPlatform. No type returns that
+ *  client's platform, or false when it is not Atlas. A type returns
+ *  whether the platform equals that string. Free isAtlasPlatform() stays
+ *  the shell session. 2.8.0: for(handle) also binds serverStatus. An omitted
+ *  read preference
  *  uses that client's hello. null still skips hello and runs on the
  *  connected member. Free serverStatus() stays the shell session.
  *  2.7.0: for(handle) also binds serverCmdLineOpts. That is the command
@@ -49,7 +53,7 @@
 if (typeof __lib === 'undefined') (
    __lib = {
       "name": "mdblib.js",
-      "version": "2.8.0"
+      "version": "2.9.0"
    });
 
 /*  Notes:
@@ -1459,7 +1463,7 @@ async function withChildSession(mongo, fn) {
     *  still one global and is restored with db. materializeNodes uses this.
     *  mdblib.for(handle) binds hello, name, snapshot, identity, scope,
     *  serverVer, fCV, host, hostInfo, serverCmdLineOpts, serverStatus,
-    *  stats, collStats,
+    *  isAtlasPlatform, stats, collStats,
     *  databases, collections, listCatalog, and catalog for this Database.
     */
    const parentDb = db;
@@ -2661,7 +2665,7 @@ mdblib = {
        *  serverVer, fCV, host, and isSharded read this client's slot.
        *  hostInfo is the full document on this client. serverCmdLineOpts is
        *  that client's command document. serverStatus runs on this client.
-       *  stats and collStats
+       *  isAtlasPlatform reads this client's snapshot slot. stats and collStats
        *  run on this Database. databases lists that
        *  client. collections lists this Database. listCatalog and catalog
        *  run on this client.
@@ -2681,6 +2685,7 @@ mdblib = {
          "hostInfo": () => hostInfo(target),
          "serverCmdLineOpts": () => serverCmdLineOpts(target),
          "serverStatus": (opts, readPref) => serverStatus(opts, readPref, target),
+         "isAtlasPlatform": (type) => isAtlasPlatform(type, target),
          "isSharded": () => isShardedOn(target),
          "stats": (dbName) => $stats(dbName, target),
          "collStats": (collName, owningShardCache) => $collStats(
@@ -2700,11 +2705,15 @@ mdblib = {
    }
 };
 
-function isAtlasPlatform(type = null) {
+function isAtlasPlatform(type = null, handle) {
    /*
-    *  Evaluate the Atlas deployment platform type
+    *  Atlas deployment platform. No Database uses the shell client.
+    *  A Database in the second argument reads that client.
+    *  for(handle).isAtlasPlatform closes over it.
+    *  No type returns the platform string, or false when this is not Atlas.
+    *  A type returns whether the platform equals that string.
     */
-   const platform = sessionSnapshot().atlasPlatform;
+   const platform = sessionSnapshot(handle).atlasPlatform;
    if (type == null) return platform;
    return platform == type;
 }
