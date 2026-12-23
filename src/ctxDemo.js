@@ -2,14 +2,14 @@
 (async() => {
    /*
     *  Name: "ctxDemo.js"
-    *  Version: "0.2.9"
+    *  Version: "0.2.10"
     *  Description: "demonstrates db injection after load() — lexical scope vs mdblib.for(db)"
     *  Disclaimer: "https://raw.githubusercontent.com/tap1r/mongodb-scripts/master/DISCLAIMER.md"
     *  Authors: ["tap1r <luke.prochazka@gmail.com>"]
     *  Roadmap: "https://raw.githubusercontent.com/tap1r/mongodb-scripts/master/ROADMAP.md" (required context)
     *
     *  Legacy archive line: v0.1.0 in legacy/mongo-shell is the frozen sketch
-    *  (it still falls back to isMaster). This live file is v0.2.9 on the
+    *  (it still falls back to isMaster). This live file is v0.2.10 on the
     *  mongosh line. See ROADMAP.md → ctxDemo.js.
     *
     *  Notes:
@@ -18,9 +18,10 @@
     *  - section 8 loads mdblib.js when for() is not already loaded, from
     *    $MDBLIB, ~/.mongodb, or the working directory. It prints pass or fail
     *    for name, identity, the lexical trap, a shared snapshot, scope,
-    *    serverVer, fCV, host, hostInfo, isSharded, stats, collStats, databases,
-    *    collections, and catalog on the shell client. On a shared tier a
-    *    hidden admin or system.version passes when the siblings agree.
+    *    serverVer, fCV, host, hostInfo, serverCmdLineOpts, isSharded,
+    *    stats, collStats, databases, collections, and catalog on the
+    *    shell client. On a shared tier a hidden admin or system.version
+    *    passes when the siblings agree.
     *    It does not throw. A missing file skips it. An already loaded
     *    library is left in place
     *  - hello() only. No isMaster fallback (SERVER-49989; replies differ)
@@ -674,8 +675,8 @@
    banner('8. Real mdblib on the shell client');
    explain(`
    Use case: load mdblib.js and check name, identity, the lexical trap, a
-   shared snapshot, scope, serverVer, fCV, host, hostInfo, stats, collStats,
-   databases, collections, and catalog on the shell client.
+   shared snapshot, scope, serverVer, fCV, host, hostInfo, serverCmdLineOpts,
+   stats, collStats, databases, collections, and catalog on the shell client.
    parent and admin are siblings. Read pass or fail on each line.
    Restriction: shell hello() and stats() stay synchronous, so this section
    does not repeat section 5. Section 5's overlap stays on the stand-in.
@@ -908,6 +909,37 @@
                'hostInfo() inside const db = admin still reads the shell client',
                !!(trappedInfo && trappedInfo.ok && nameParent && trappedName === nameParent),
                trappedInfo && trappedInfo.ok ? (trappedName === nameParent ? 'match' : 'differ') : (trappedInfo && trappedInfo.error)
+            );
+         }
+
+         if (typeof parentFacade.serverCmdLineOpts !== 'function' || typeof adminFacade.serverCmdLineOpts !== 'function') {
+            console.log('skip  this mdblib has for() and no serverCmdLineOpts()');
+         } else {
+            function dbPathOf(doc) {
+               const storage = doc && doc.parsed && doc.parsed.storage;
+               return (storage && storage.dbPath != null) ? String(storage.dbPath) : '';
+            }
+            const optsParent = call(() => parentFacade.serverCmdLineOpts());
+            const optsAdmin = call(() => adminFacade.serverCmdLineOpts());
+            const pathParent = optsParent.ok ? dbPathOf(optsParent.value) : '';
+            const pathAdmin = optsAdmin.ok ? dbPathOf(optsAdmin.value) : '';
+            const optsErr = [optsParent.error, optsAdmin.error].filter(Boolean).join('; ');
+            check(
+               'parent and admin serverCmdLineOpts() share a dbPath',
+               optsParent.ok && optsAdmin.ok && !!pathParent && pathParent === pathAdmin,
+               optsParent.ok && optsAdmin.ok ? (pathParent === pathAdmin ? 'match' : 'differ') : optsErr
+            );
+            let trappedOpts = null;
+            (function shadowCmdLine() {
+               const db = admin;
+               void db;
+               trappedOpts = call(() => serverCmdLineOpts());
+            })();
+            const trappedPath = trappedOpts && trappedOpts.ok ? dbPathOf(trappedOpts.value) : '';
+            check(
+               'serverCmdLineOpts() inside const db = admin still reads the shell client',
+               !!(trappedOpts && trappedOpts.ok && pathParent && trappedPath === pathParent),
+               trappedOpts && trappedOpts.ok ? (trappedPath === pathParent ? 'match' : 'differ') : (trappedOpts && trappedOpts.error)
             );
          }
 

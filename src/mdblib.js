@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 /*
  *  Name: "mdblib.js"
- *  Version: "2.6.0"
+ *  Version: "2.7.0"
  *  Description: mongosh shell helper library
  *  Disclaimer: https://raw.githubusercontent.com/tap1r/mongodb-scripts/master/DISCLAIMER.md
  *  Authors: ["tap1r <luke.prochazka@gmail.com>"]
@@ -12,6 +12,9 @@
  *  This file is mongosh-only. TopologySnapshot.fromSession() lists cluster
  *  identity; materializeNodes({ depth }) gathers remotes via child Mongo()
  *  (no load of discovery.js). resolveOptions overlays JSONC then --eval.
+ *  2.7.0: for(handle) also binds serverCmdLineOpts. That is the command
+ *  document on that client. A denied command returns parsed.storage.dbPath
+ *  "unknown". Free serverCmdLineOpts() stays the shell session.
  *  2.6.0: for(handle) also binds hostInfo. hostInfo is the full document on
  *  that client. host() stays the snapshot hostname. Free hostInfo() stays
  *  the shell session. 2.5.0: for(handle) also binds listCatalog and catalog.
@@ -43,7 +46,7 @@
 if (typeof __lib === 'undefined') (
    __lib = {
       "name": "mdblib.js",
-      "version": "2.6.0"
+      "version": "2.7.0"
    });
 
 /*  Notes:
@@ -1452,8 +1455,8 @@ async function withChildSession(mongo, fn) {
     *  snapshot fields. The child entry starts cold. __collStatsOnMongos is
     *  still one global and is restored with db. materializeNodes uses this.
     *  mdblib.for(handle) binds hello, name, snapshot, identity, scope,
-    *  serverVer, fCV, host, hostInfo, stats, collStats, databases,
-    *  collections, listCatalog, and catalog for this Database.
+    *  serverVer, fCV, host, hostInfo, serverCmdLineOpts, stats, collStats,
+    *  databases, collections, listCatalog, and catalog for this Database.
     */
    const parentDb = db;
    const parentCollStats = __collStatsOnMongos;
@@ -2415,23 +2418,26 @@ function hostInfo(handle) {
    return info;
 }
 
-function serverCmdLineOpts() {
+function serverCmdLineOpts(handle) {
    /*
-    *  Forward compatibility with db.serverCmdLineOpts()
+    *  Forward compatibility with db.serverCmdLineOpts().
+    *  No argument uses the shell client. A Database argument reads that
+    *  client. for(handle).serverCmdLineOpts closes over it.
+    *  A denied command returns parsed.storage.dbPath "unknown".
     */
-   let serverCmdLineOpts = {};
+   const target = databaseOf(handle);
+   let opts = {};
    try {
-      serverCmdLineOpts = db.serverCmdLineOpts();
+      opts = target.serverCmdLineOpts() || {};
    } catch (_) {
-      // console.debug(`\x1b[31m[WARN] insufficient rights to execute db.serverCmdLineOpts()\n${error}\x1b[0m`);
-      serverCmdLineOpts = { "parsed": { "storage": { "dbPath": "unknown" } } };
+      opts = { "parsed": { "storage": { "dbPath": "unknown" } } };
    }
 
-   if (typeof serverCmdLineOpts.parsed.storage === 'undefined') {
-      serverCmdLineOpts = { "parsed": { "storage": { "dbPath": "unknown" } } };
+   if (typeof opts.parsed.storage === 'undefined') {
+      opts = { "parsed": { "storage": { "dbPath": "unknown" } } };
    }
 
-   return serverCmdLineOpts;
+   return opts;
 }
 
 function atlasDeployment(helloDoc = {}, hostInfoDoc = {}, hostInfoError = null, serverStatusDoc = {}) {
@@ -2649,7 +2655,8 @@ mdblib = {
        *  Shell commands stay synchronous. identity and scope are not cached
        *  as a second snapshot. scope is not stored on the Mongo client.
        *  serverVer, fCV, host, and isSharded read this client's slot.
-       *  hostInfo is the full document on this client. stats and collStats
+       *  hostInfo is the full document on this client. serverCmdLineOpts is
+       *  that client's command document. stats and collStats
        *  run on this Database. databases lists that
        *  client. collections lists this Database. listCatalog and catalog
        *  run on this client.
@@ -2667,6 +2674,7 @@ mdblib = {
          "fCV": (ver) => fCVOn(target, ver),
          "host": () => hostOn(target),
          "hostInfo": () => hostInfo(target),
+         "serverCmdLineOpts": () => serverCmdLineOpts(target),
          "isSharded": () => isShardedOn(target),
          "stats": (dbName) => $stats(dbName, target),
          "collStats": (collName, owningShardCache) => $collStats(
