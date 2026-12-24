@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 /*
  *  Name: "dbstats.js"
- *  Version: "2.0.3"
+ *  Version: "2.0.4"
  *  Description: "DB storage stats uber script"
  *  Disclaimer: "https://raw.githubusercontent.com/tap1r/mongodb-scripts/master/DISCLAIMER.md"
  *  Authors: ["tap1r <luke.prochazka@gmail.com>"]
@@ -153,7 +153,7 @@
  */
 
 (() => {
-   const __script = { "name": "dbstats.js", "version": "2.0.3" };
+   const __script = { "name": "dbstats.js", "version": "2.0.4" };
    __dbstatsScriptStarted = Date.now();
    if (typeof __lib === 'undefined') {
       /*
@@ -393,6 +393,9 @@
    // connection preferences
    typeof readPref === 'undefined' && (readPref = (hello().secondary) ? 'secondaryPreferred' : 'primaryPreferred');
 
+   /*
+    *  Gather
+    */
    async function main() {
       /*
        *  main
@@ -1727,88 +1730,240 @@
       return { "used": null, "total": null };
    }
 
-   function tableOut(dbStats = {}) {
+   function compareBy(keyOrGetter, dir = 1) {
       /*
-       *  Print plain tabular report
+       *  Comparator factory: string key or getter, dir 1|-1. Null/non-finite numerics sort last.
        */
-      if (printExpandedNodes(dbStats, printDatabaseTables)) return;
-      printCompactionLegend();
-      printDatabaseTables(dbStats);
-      printDbPath(dbStats);
+      const get = (typeof keyOrGetter === 'function') ? keyOrGetter : (o => o[keyOrGetter]);
+      return (a, b) => {
+         const av = get(a), bv = get(b);
+         if (typeof av === 'string' && typeof bv === 'string')
+            return dir * av.localeCompare(bv);
+         const an = (av == null) ? NaN : +av, bn = (bv == null) ? NaN : +bv;
+         const aOk = Number.isFinite(an), bOk = Number.isFinite(bn);
+         if (aOk && bOk) return dir * (an - bn);
+         if (aOk !== bOk) return aOk ? -1 : 1; // finite before null/NaN
+         if (av == null && bv == null) return 0;
+         return dir * String(av).localeCompare(String(bv));
+      };
    }
 
-   function nsTableOut(dbStats = {}) {
+   function stableSort(arr, cmp) {
       /*
-       *  Print aggregated namespaces tabular report.
+       *  Non-mutating sort: toSorted on mongosh 2+, copy+.sort otherwise.
        */
-      if (printExpandedNodes(dbStats, printNamespaceTables)) return;
-      printCompactionLegend();
-      printNamespaceTables(dbStats);
-      printDbPath(dbStats, { "summarizeIndexes": outputVerbosity() === 'summary' });
+      if (!Array.isArray(arr)) return arr;
+      return shellVer(2.0) ? arr.toSorted(cmp) : arr.slice().sort(cmp);
    }
 
-   function printDatabaseTables(dbStats = {}, { leadBlank = true } = {}) {
-      const verb = outputVerbosity();
-      if (verb === 'summary') {
-         projectDatabases(dbStats.databases || []).forEach(database => {
-            printDbHeader(database, { leadBlank });
-            leadBlank = true;
-            printDb(database);
-         });
-         return;
+   function sortBy(type) {
+      /*
+       *  Resolve options.sort[type] → comparator (first non-zero key wins).
+       *  reuse / idxReuse are free/storage ratios. compaction is the
+       *  compact/rebuild/resync/wait rank (N/A last).
+       */
+      const sortByType = sortOptions[type] || {};
+      const sortKey = Object.keys(sortByType).find(key => sortByType[key] !== 0) || 'name';
+      const dir = sortByType[sortKey] === -1 ? -1 : 1;
+      const indexRow = type === 'index';
+      const getters = {
+         "name": o => o.name,
+         "namespace": o => o.namespace,
+         "dataSize": o => o.dataSize,
+         "storageSize": o => o.storageSize,
+         "freeStorageSize": o => o.freeStorageSize,
+         "idxDataSize": o => {
+            const free = indexRow ? o.freeStorageSize : o.totalIndexBytesReusable;
+            const storage = indexRow ? o.storageSize : o.totalIndexSize;
+            if (!freeStorageKnown(free)) return null;
+            return +storage - +free;
+         },
+         "idxStorageSize": o => indexRow ? o.storageSize : o.totalIndexSize,
+         "idxFreeStorageSize": o => indexRow ? o.freeStorageSize : o.totalIndexBytesReusable,
+         "objects": o => o.objects,
+         "reuse": o => jsonReuse(o.freeStorageSize, o.storageSize),
+         "idxReuse": o => jsonReuse(o.totalIndexBytesReusable, o.totalIndexSize),
+         "compression": o => o.compression,
+         "compaction": o => compactionSortKey(o, type)
+      };
+
+      return compareBy(getters[sortKey] || getters.name, dir);
+   }
+
+   function topologyDepth() {
+      /*
+       *  One gather+printer depth. Cluster kind selects the walk.
+       *  replica / sharded / output.topology alias topology.depth.
+       */
+      if (String(outputOptions.topology || '').toLowerCase() === 'expanded') return 'expanded';
+      return resolveTopologyDepth(topologyOptions);
+   }
+
+   function isConfigSvrNode(node = {}) {
+      return node.configsvr === true
+         || (Array.isArray(node.shards) && node.shards.length === 1 && node.shards[0] === 'config');
+   }
+
+   function markMongosClusterData(topology) {
+      /*
+       *  When CSRS members are in the walk, mongos totals are
+       *  cluster data (no local/metadata). discover:false keeps config
+       *  on the router row.
+       */
+      if (!topology || topologyOptions.discover === false) return;
+      const connecting = topology.connecting;
+      if (!connecting || connecting.proc !== 'mongos') return;
+      const hasCsrs = ((topology.nodes || []).some(node =>
+         node && isConfigSvrNode(node) && node.connecting !== true
+      ));
+      if (!hasCsrs) return;
+      connecting.omitConfigDb = true;
+      connecting.dbPath = 'cluster data';
+   }
+
+   function currentAuthUser() {
+      try {
+         const cs = db.adminCommand({ "connectionStatus": 1 });
+         const users = (cs && cs.authInfo && cs.authInfo.authenticatedUsers) || [];
+         const u = users[0];
+         if (!u || !u.user) return null;
+         return { "user": u.user, "db": u.db || 'admin' };
+      } catch (_) {
+         return null;
       }
-      projectCollectionsByDatabase(dbStats).forEach(({ database, collections }) => {
-         printDbHeader(database, { leadBlank });
-         leadBlank = true;
-         printCollHeader(collections.length);
-         collections.forEach(collection => {
-            printCollection(collection);
-            projectIndexes(collection).forEach(printIndex);
-         });
-         if (verb === 'full' && !limitActive()) {
-            const views = database.views || [];
-            printViewHeader(views.length);
-            views.forEach(({ name }) => printView(name));
+   }
+
+   function hasDirectShardOperationsRole(roles = []) {
+      return (roles || []).some(r => r && r.role === 'directShardOperations');
+   }
+
+   function directShardRoleHost(node) {
+      const host = node && node.instance;
+      if (!host || host === 'sharded' || host === 'serverless' || host === 'sharedTier') return '';
+      if (node.connecting === true || node.proc === 'mongos') return '';
+      return host;
+   }
+
+   function directShardRoleBook(topology) {
+      /*
+       *  One book for the walk. Null when this topology does not grant.
+       *  ready resolves after every tracked member has finished its attempt,
+       *  so a secondary does not read user databases before the role replicates.
+       */
+      if (!topology || (topology.cluster && topology.cluster.kind) !== 'sharded') return null;
+      if (typeof serverVer === 'function' && !serverVer('8.0')) return null;
+      const user = currentAuthUser();
+      if (!user) return null;
+      let remaining = (topology.nodes || []).filter(node => directShardRoleHost(node)).length;
+      let resolveReady;
+      const ready = new Promise(resolve => { resolveReady = resolve; });
+      if (remaining === 0) resolveReady();
+      return {
+         user,
+         "granted": 0,
+         "failed": 0,
+         "revokeFailed": [],
+         ready,
+         tracks(node) { return !!directShardRoleHost(node); },
+         arrive() {
+            remaining -= 1;
+            if (remaining <= 0) resolveReady();
          }
-         printDb(database, { "header": true });
-      });
+      };
    }
 
-   function printNamespaceTables(dbStats = {}, { leadBlank = true } = {}) {
+   async function directShardRoleOnSession(session, book, helloDoc, node) {
       /*
-       *  Copy rows — do not mutate live collection objects.
+       *  Grant on this child session. connectionStatus is a driver command.
+       *  helloDoc is the probe connectAndGather already stored. A mongos
+       *  is not tracked. The attempt waits until every tracked member has
+       *  arrived, then the caller gathers.
        */
-      const verb = outputVerbosity();
-      let namespaces = (dbStats.databases || []).flatMap(database =>
-         (database.collections || []).map(collection => ({
-            "namespace": database.name + '.' + collection.name,
-            "name": collection.name,
-            "dataSize": collection.dataSize,
-            "compression": collection.compression,
-            "compressor": collection.compressor,
-            "storageSize": collection.storageSize,
-            "freeStorageSize": collection.freeStorageSize,
-            "freeStorageComplete": collection.freeStorageComplete,
-            "objects": collection.objects,
-            "indexes": collection.indexes,
-            "allocUnit": collection.allocUnit,
-            "internalPageSize": collection.internalPageSize
-         }))
-      );
-      if (verb === 'compactonly') {
-         namespaces = namespaces.filter(collectionHasCompactable);
+      const tracked = !!(book && typeof book.tracks === 'function' && book.tracks(node));
+      let status = 'skip';
+      try {
+         if (!tracked) return status;
+         if (!session || !session.db || !book.user) {
+            status = 'failed';
+            return status;
+         }
+         const admin = session.db.getSiblingDB('admin');
+         const cs = await awaitPlain(driverCommand(admin, { "connectionStatus": 1 })) || {};
+         const roles = (cs.authInfo && cs.authInfo.authenticatedUserRoles) || [];
+         if (hasDirectShardOperationsRole(roles)) {
+            status = 'already';
+            return status;
+         }
+         if (!helloDoc || !helloDoc.isWritablePrimary) {
+            status = 'not_primary';
+            return status;
+         }
+         const res = await awaitPlain(driverCommand(session.db.getSiblingDB(book.user.db), {
+            "grantRolesToUser": book.user.user,
+            "roles": [{ "role": 'directShardOperations', "db": 'admin' }],
+            "writeConcern": { "w": 'majority', "wtimeout": 10000 }
+         }));
+         status = (res && res.ok) ? 'granted' : 'failed';
+         return status;
+      } catch (e) {
+         const msg = (e && (e.errmsg || e.message)) || String(e);
+         status = /not writable primary|not master|not primary/i.test(msg) ? 'not_primary' : 'failed';
+         return status;
+      } finally {
+         if (tracked && book) {
+            if (status === 'granted') book.granted++;
+            else if (status === 'failed') book.failed++;
+            if (typeof book.arrive === 'function') book.arrive();
+            if (book.ready && typeof book.ready.then === 'function') await book.ready;
+         }
       }
-      namespaces = namespaces.filter(ns => rowMeetsLimit(ns, 'collection'));
-      const ranked = (limitN() > 0)
-         ? stableSort(namespaces, printerRank('namespace')).slice(0, limitN())
-         : stableSort(namespaces, sortBy('namespace'));
+   }
 
-      printNSHeader(ranked.length, { leadBlank });
-      ranked.forEach(namespace => {
-         printNamespace(namespace);
-         if (verb === 'summary') return;
-         projectIndexes(namespace).forEach(printIndex);
-      });
+   async function finishDirectShardRole(session, book, node, status) {
+      /*
+       *  Revoke on the same session that granted. already and not_primary
+       *  leave the user alone. granted was counted before the gather.
+       */
+      if (!session || !book || !book.user || status !== 'granted') return;
+      try {
+         const res = await awaitPlain(driverCommand(session.db.getSiblingDB(book.user.db), {
+            "revokeRolesFromUser": book.user.user,
+            "roles": [{ "role": 'directShardOperations', "db": 'admin' }],
+            "writeConcern": { "w": 'majority', "wtimeout": 10000 }
+         }));
+         if (res && res.ok) return;
+      } catch (_) { /* recorded below */ }
+      book.revokeFailed.push(node && node.instance);
+   }
+
+   function directShardRoleWarnings(book) {
+      const warnings = [];
+      if (!book) return warnings;
+      if (book.granted) {
+         warnings.push({
+            "code": 'directShardOperationsAssumed',
+            "message": 'Temporarily granted the directShardOperations role on shard-local users so MongoDB 8+ allows user-database dbStats on direct shard connections. The role is revoked after the walk.'
+         });
+      } else if (book.failed) {
+         warnings.push({
+            "code": 'directShardOperationsRequired',
+            "message": 'MongoDB 8+ rejected user-database dbStats on direct shard connections. Grant the built-in directShardOperations role on each shard-local user, or shard-local userAdmin was unable to grant it for this walk.'
+         });
+      }
+      for (const instance of book.revokeFailed || []) {
+         warnings.push({
+            "code": 'directShardOperationsRevokeFailed',
+            "message": `Failed to revoke the directShardOperations role on ${instance} after the walk. Revoke it on that shard-local user.`
+         });
+      }
+      return warnings;
+   }
+
+   /*
+    *  Contract
+    */
+   function freeStorageKnown(bytes) {
+      return bytes != null && !Number.isNaN(+bytes);
    }
 
    function collectionCompactionExtra(collection = {}) {
@@ -1828,44 +1983,100 @@
       };
    }
 
-   function indexIsCompactable(index = {}) {
-      return jsonCompaction('index', index.storageSize, index.freeStorageSize, indexCompactionExtra(index)) != null;
-   }
-
-   function collectionHasCompactable(collection = {}) {
-      /*
-       *  compactOnly keeps a collection when its own action is compact or
-       *  wait, or an index rebuild, _id_ compact, or last shard-key index
-       *  compact promotes it to compact.
-       */
-      return jsonAction(collectionAction(collection)) != null;
-   }
-
-   function printExpandedNodes(dbStats, printBody) {
-      /*
-       *  topology.depth expanded: one catalog table per materialized node.
-       */
-      const topology = dbStats.topology;
-      const nodes = (topology && topology.nodes) || [];
-      if (!topologyDepthExpanded()) return false;
-      if (!nodes.some(n => n && n.connecting !== true && n.stats)) return false;
-      const summarizeIndexes = printBody === printNamespaceTables && outputVerbosity() === 'summary';
-      printCompactionLegend();
-      nodes.forEach(node => {
-         if (!node || (!node.stats && !node.error)) return;
-         printNodeBanner(node);
-         if (!node.stats) return;
-         printBody(node.stats, { "leadBlank": false });
-         printDbPath(node.stats, { "hostLine": false, summarizeIndexes });
-      });
-      if (nodes.length > 1) {
-         printRule('heavy');
-         printTopologyMembers(topology);
-         printClusterConsumption(topology);
-         printDirectShardNotes(dbStats);
-         printRule('heavy');
+   function formatCompaction(kind, storageSize, freeStorageSize, { oplog = false, idIndex = false, shardKeyIndex = false, incomplete = false } = {}) {
+      if (!freeStorageKnown(freeStorageSize)) return 'N/A ';
+      if (kind === 'collection') {
+         if (oplog && compactionHelper('collection', storageSize, freeStorageSize)) return 'wait';
+         if (compactionHelper('collection', storageSize, freeStorageSize)) return 'compact';
+         return incomplete ? 'N/A ' : '———— ';
       }
-      return true;
+      if (kind === 'index') {
+         // _id_ cannot be dropped. On FCV 6.0+ neither can the last remaining
+         // ranged shard-key index. Both are collection compact() at the index threshold.
+         if ((idIndex || shardKeyIndex) && compactionHelper('index', storageSize, freeStorageSize)) return 'compact';
+         if (compactionHelper('index', storageSize, freeStorageSize)) return 'rebuild';
+         return incomplete ? 'N/A ' : '———— ';
+      }
+      if (kind === 'dbPath') {
+         if (compactionHelper('dbPath', storageSize, freeStorageSize)) return 'resync';
+         return incomplete ? 'N/A ' : '———— ';
+      }
+      return incomplete ? 'N/A ' : '———— ';
+   }
+
+   function actionKey(label) {
+      return String(label || '').trim();
+   }
+
+   function isWorkAction(label) {
+      const key = actionKey(label);
+      return key === 'rebuild' || key === 'compact' || key === 'wait' || key === 'resync';
+   }
+
+   function indexAction(index = {}) {
+      return formatCompaction('index', index.storageSize, index.freeStorageSize, indexCompactionExtra(index));
+   }
+
+   function collectionAction(collection = {}) {
+      /*
+       *  compact() is the collection operation. It also rebuilds ready indexes,
+       *  so an index rebuild, an _id_ compact, or the last shard-key index
+       *  compact promotes the collection to compact.
+       *  wait on the oplog stays wait.
+       */
+      const own = formatCompaction('collection', collection.storageSize, collection.freeStorageSize, collectionCompactionExtra(collection));
+      if (actionKey(own) === 'wait' || actionKey(own) === 'compact') return own;
+      const promoted = (collection.indexes || []).some(index => {
+         const label = actionKey(indexAction(index));
+         return label === 'rebuild' || label === 'compact';
+      });
+      return promoted ? 'compact' : own;
+   }
+
+   function jsonAction(label) {
+      const key = actionKey(label);
+      return isWorkAction(key) ? key : null;
+   }
+
+   function rankCompactionLabel(label) {
+      /*
+       *  Higher = stronger recommendation. N/A and unknown sort last.
+       *  Rank is for sort only. The printed rollup does not use it.
+       */
+      const key = actionKey(label);
+      if (key === 'resync') return 4;
+      if (key === 'rebuild') return 3;
+      if (key === 'compact') return 2;
+      if (key === 'wait') return 1;
+      if (key === '————') return 0;
+      return null;
+   }
+
+   function compactionSortKey(o = {}, type = 'collection') {
+      if (type === 'db') {
+         const collections = o.collections || [];
+         const unmeasured = !collections.length && countTotal(o.ncollections) > 0;
+         if (!unmeasured) {
+            const ranks = [];
+            collections.forEach(collection => {
+               ranks.push(rankCompactionLabel(collectionAction(collection)));
+               (collection.indexes || []).forEach(index => ranks.push(rankCompactionLabel(indexAction(index))));
+            });
+            const known = ranks.filter(rank => rank != null);
+            if (!known.length) return null;
+            return Math.max.apply(null, known);
+         }
+         const ns = rankCompactionLabel(formatCompaction('collection', o.storageSize, o.freeStorageSize, {
+            "incomplete": o.freeStorageComplete === false
+         }));
+         const idx = rankCompactionLabel(formatCompaction('index', o.totalIndexSize, o.totalIndexBytesReusable, {
+            "incomplete": o.totalIndexBytesReusableComplete === false
+         }));
+         if (ns == null && idx == null) return null;
+         return Math.max(ns == null ? 0 : ns, idx == null ? 0 : idx);
+      }
+      if (type === 'index') return rankCompactionLabel(indexAction(o));
+      return rankCompactionLabel(collectionAction(o));
    }
 
    function jsonNumber(n) {
@@ -2183,7 +2394,7 @@
       const payload = {
          "ok": 1,
          "name": 'dbstats.js',
-         "version": '2.0.3',
+         "version": '2.0.4',
          "generatedAt": new Date(),
          "hostname": dbStats.hostname || null,
          "proc": dbStats.proc || null,
@@ -2228,6 +2439,1294 @@
          .replace(/\u2029/g, '\\u2029');
    }
 
+   /*
+    *  Terminal printer
+    */
+   function tableOut(dbStats = {}) {
+      /*
+       *  Print plain tabular report
+       */
+      if (printExpandedNodes(dbStats, printDatabaseTables)) return;
+      printCompactionLegend();
+      printDatabaseTables(dbStats);
+      printDbPath(dbStats);
+   }
+
+   function nsTableOut(dbStats = {}) {
+      /*
+       *  Print aggregated namespaces tabular report.
+       */
+      if (printExpandedNodes(dbStats, printNamespaceTables)) return;
+      printCompactionLegend();
+      printNamespaceTables(dbStats);
+      printDbPath(dbStats, { "summarizeIndexes": outputVerbosity() === 'summary' });
+   }
+
+   function printDatabaseTables(dbStats = {}, { leadBlank = true } = {}) {
+      const verb = outputVerbosity();
+      if (verb === 'summary') {
+         projectDatabases(dbStats.databases || []).forEach(database => {
+            printDbHeader(database, { leadBlank });
+            leadBlank = true;
+            printDb(database);
+         });
+         return;
+      }
+      projectCollectionsByDatabase(dbStats).forEach(({ database, collections }) => {
+         printDbHeader(database, { leadBlank });
+         leadBlank = true;
+         printCollHeader(collections.length);
+         collections.forEach(collection => {
+            printCollection(collection);
+            projectIndexes(collection).forEach(printIndex);
+         });
+         if (verb === 'full' && !limitActive()) {
+            const views = database.views || [];
+            printViewHeader(views.length);
+            views.forEach(({ name }) => printView(name));
+         }
+         printDb(database, { "header": true });
+      });
+   }
+
+   function printNamespaceTables(dbStats = {}, { leadBlank = true } = {}) {
+      /*
+       *  Copy rows — do not mutate live collection objects.
+       */
+      const verb = outputVerbosity();
+      let namespaces = (dbStats.databases || []).flatMap(database =>
+         (database.collections || []).map(collection => ({
+            "namespace": database.name + '.' + collection.name,
+            "name": collection.name,
+            "dataSize": collection.dataSize,
+            "compression": collection.compression,
+            "compressor": collection.compressor,
+            "storageSize": collection.storageSize,
+            "freeStorageSize": collection.freeStorageSize,
+            "freeStorageComplete": collection.freeStorageComplete,
+            "objects": collection.objects,
+            "indexes": collection.indexes,
+            "allocUnit": collection.allocUnit,
+            "internalPageSize": collection.internalPageSize
+         }))
+      );
+      if (verb === 'compactonly') {
+         namespaces = namespaces.filter(collectionHasCompactable);
+      }
+      namespaces = namespaces.filter(ns => rowMeetsLimit(ns, 'collection'));
+      const ranked = (limitN() > 0)
+         ? stableSort(namespaces, printerRank('namespace')).slice(0, limitN())
+         : stableSort(namespaces, sortBy('namespace'));
+
+      printNSHeader(ranked.length, { leadBlank });
+      ranked.forEach(namespace => {
+         printNamespace(namespace);
+         if (verb === 'summary') return;
+         projectIndexes(namespace).forEach(printIndex);
+      });
+   }
+
+   function indexIsCompactable(index = {}) {
+      return jsonCompaction('index', index.storageSize, index.freeStorageSize, indexCompactionExtra(index)) != null;
+   }
+
+   function collectionHasCompactable(collection = {}) {
+      /*
+       *  compactOnly keeps a collection when its own action is compact or
+       *  wait, or an index rebuild, _id_ compact, or last shard-key index
+       *  compact promotes it to compact.
+       */
+      return jsonAction(collectionAction(collection)) != null;
+   }
+
+   function printExpandedNodes(dbStats, printBody) {
+      /*
+       *  topology.depth expanded: one catalog table per materialized node.
+       */
+      const topology = dbStats.topology;
+      const nodes = (topology && topology.nodes) || [];
+      if (!topologyDepthExpanded()) return false;
+      if (!nodes.some(n => n && n.connecting !== true && n.stats)) return false;
+      const summarizeIndexes = printBody === printNamespaceTables && outputVerbosity() === 'summary';
+      printCompactionLegend();
+      nodes.forEach(node => {
+         if (!node || (!node.stats && !node.error)) return;
+         printNodeBanner(node);
+         if (!node.stats) return;
+         printBody(node.stats, { "leadBlank": false });
+         printDbPath(node.stats, { "hostLine": false, summarizeIndexes });
+      });
+      if (nodes.length > 1) {
+         printRule('heavy');
+         printTopologyMembers(topology);
+         printClusterConsumption(topology);
+         printDirectShardNotes(dbStats);
+         printRule('heavy');
+      }
+      return true;
+   }
+
+   function formatUnit(metric) {
+      /*
+       *  Pretty format unit
+       */
+      return scaled.format(metric);
+   }
+
+   function formatGroupedCount(n) {
+      /*
+       *  Object counts group by thousands. JSON keeps the number.
+       */
+      if (n == null || n === '') return '';
+      if (typeof n === 'object' && typeof n.toNumber === 'function') n = n.toNumber();
+      const value = Number(n);
+      if (!Number.isFinite(value)) return String(n);
+      return value.toLocaleString('en-US');
+   }
+
+   function formatStorageSize(bytes, { stub = false, allocUnit } = {}) {
+      /*
+       *  On-disk size. Stubs stay 0. Measured empty WT tables display the allocation
+       *  unit (default 4 KiB). JSON keeps the measured number.
+       */
+      if (stub) return formatUnit(bytes == null ? 0 : bytes);
+      if (bytes == null || Number.isNaN(+bytes)) return formatUnit(0);
+      if (+bytes === 0) {
+         const unit = +allocUnit;
+         const floor = (Number.isFinite(unit) && unit > 0) ? unit : WIREDTIGER_MIN_ALLOC_SIZE;
+         return formatUnit(floor);
+      }
+      return formatUnit(bytes);
+   }
+
+   function formatPct(numerator = 0, denominator = 1) {
+      /*
+       *  One decimal. Integer part is two digits with a space, not a
+       *  leading zero: 5.0% → " 5.0%", 50.0% → "50.0%".
+       *  Zero/null/NaN denominator → N/A (not Infinity%/NaN%).
+       */
+      const num = +numerator, den = +denominator;
+      if (!Number.isFinite(num) || !Number.isFinite(den) || den === 0) return 'N/A';
+      const pct = (num / den) * 100;
+      if (!Number.isFinite(pct)) return 'N/A';
+      const sign = pct < 0 ? '-' : '';
+      const [ints, frac] = Math.abs(pct).toFixed(1).split('.');
+      return `${sign}${ints.padStart(2, ' ')}.${frac}%`;
+   }
+
+   function formatFree(bytes, storageSize, { lowerBound = false } = {}) {
+      /*
+       *  Free / reuse. Hidden WT free-space (Atlas M0/Flex) → N/A, not 0.
+       *  lowerBound: collStats rollup may omit unauthorized/filtered NS (*).
+       */
+      if (!freeStorageKnown(bytes)) {
+         return ('N/A / N/A').padStart(freeWidth);
+      }
+      const unit = formatUnit(bytes) + (lowerBound ? '*' : '');
+      return (unit + ' / ' + formatPct(bytes, storageSize)).padStart(freeWidth);
+   }
+
+   function compactionLegendItems() {
+      /*
+       *  Legend copy for tabular and HTML. Matches formatCompaction.
+       *  Printed once, before the first table.
+       */
+      return [
+         {
+            "key": "compact",
+            "text": "Collection or _id_ index: 20% (50% for _id_, or on 6.0+ the last shard-key index) and the 1 MiB floor on 8.0+. compact() includes every ready index."
+         },
+         {
+            "key": "rebuild",
+            "text": "Secondary index: drop and rebuild above 50% and the same floor."
+         },
+         {
+            "key": "wait",
+            "text": "local.oplog.rs meets the collection threshold. Leave it; wait for capped reuse."
+         },
+         {
+            "key": "resync",
+            "text": "dbPath collection storage is above 50% reusable. Initial sync is the reclaim."
+         },
+         {
+            "key": "————",
+            "text": "Below those thresholds, or not compactable. N/A means free space is unknown."
+         }
+      ];
+   }
+
+   function compactionColour(label) {
+      const key = String(label || '').trim();
+      const kinds = key.split(/\s+/).filter(part => part === 'rebuild' || part === 'compact' || part === 'wait' || part === 'resync');
+      const colourOf = (name) => {
+         if (name === 'compact') return 'green';
+         if (name === 'rebuild') return 'yellow';
+         if (name === 'wait') return 'bright black';
+         if (name === 'resync') return 'red';
+         return '';
+      };
+      if (kinds.length === 1) return colourOf(kinds[0]);
+      if (kinds.length > 1) return 'white';
+      if (key === 'compact') return 'green';
+      if (key === 'rebuild') return 'yellow';
+      if (key === 'wait') return 'bright black';
+      if (key === 'resync') return 'red';
+      if (key === 'N/A' || key === '————') return 'white';
+      return 'yellow';
+   }
+
+   function wrapLegendText(text, width) {
+      const words = String(text).split(/\s+/).filter(Boolean);
+      const lines = [];
+      let line = '';
+      words.forEach(word => {
+         const next = line ? `${line} ${word}` : word;
+         if (line && visibleWidth(next) > width) {
+            lines.push(line);
+            line = word;
+         } else {
+            line = next;
+         }
+      });
+      if (line) lines.push(line);
+      return lines.length ? lines : [''];
+   }
+
+   function printFoot(level, text) {
+      const warn = level === 'WARN';
+      const tag = warn ? '[WARN] ' : '[NOTE] ';
+      const open = warn ? '[red][WARN] ' : '[yellow][NOTE] ';
+      const hang = ' '.repeat(tag.length);
+      const colour = warn ? '[red]' : '[yellow]';
+      const width = Math.max(16, termWidth - tag.length);
+      wrapLegendText(text, width).forEach((line, i) => {
+         const lead = i === 0 ? open : `${colour}${hang}`;
+         console.log(`${lead}${line}[/]`);
+      });
+   }
+
+   function printCompactionLegend() {
+      const textWidth = Math.max(24, termWidth - 12);
+      console.log('');
+      printRule('light');
+      console.log('[bold][green]Compaction helper recommendations[/]');
+      compactionLegendItems().forEach(({ key, text }) => {
+         const colour = compactionColour(key);
+         wrapLegendText(text, textWidth).forEach((line, i) => {
+            const label = i === 0 ? padVisible(key, 8) : padVisible('', 8);
+            console.log(`  [${colour}]${label}[/]  ${line}`);
+         });
+      });
+      printRule('light');
+   }
+
+   function tallyActions(labels) {
+      const order = ['rebuild', 'compact', 'wait', 'resync'];
+      const counts = new Map();
+      (labels || []).forEach(label => {
+         const key = actionKey(label);
+         if (!order.includes(key)) return;
+         counts.set(key, (counts.get(key) || 0) + 1);
+      });
+      return order.filter(key => counts.has(key)).map(key => `${key} ×${counts.get(key)}`).join(' ');
+   }
+
+   function rollupAdvice(labels, { own = '', summarize = false } = {}) {
+      /*
+       *  An action on a rollup is only that row's own operation (dbPath resync).
+       *  Narrower work stays on the child rows. Summary, which hides those rows,
+       *  lists the targeted counts. Blank when the children are on the page.
+       *  ———— when every child is below its threshold.
+       */
+      if (isWorkAction(own)) return actionKey(own);
+      const works = (labels || []).map(actionKey).filter(isWorkAction);
+      if (!works.length) {
+         const keys = (labels || []).map(actionKey).filter(Boolean);
+         const ownKey = actionKey(own);
+         if (ownKey === 'N/A' && keys.every(key => key === 'N/A')) return 'N/A ';
+         if (keys.length && keys.every(key => key === 'N/A')) return 'N/A ';
+         return '———— ';
+      }
+      return summarize ? tallyActions(works) : '';
+   }
+
+   function summedQuiet(label) {
+      /*
+       *  topology.depth summary has db.stats() and no collection rows.
+       *  A summed compact or rebuild would widen the job. Leave the cell
+       *  blank. Quiet and unknown stay ———— or N/A.
+       */
+      return isWorkAction(label) ? '' : label;
+   }
+
+   function databaseAdvice(database = {}, summarize = false) {
+      const collections = database.collections || [];
+      const unmeasured = !collections.length && countTotal(database.ncollections) > 0;
+      if (unmeasured) {
+         return {
+            "nsAction": summedQuiet(formatCompaction('collection', database.storageSize, database.freeStorageSize, {
+               "incomplete": database.freeStorageComplete === false
+            })),
+            "idxAction": summedQuiet(formatCompaction('index', database.totalIndexSize, database.totalIndexBytesReusable, {
+               "incomplete": database.totalIndexBytesReusableComplete === false
+            }))
+         };
+      }
+      const collectionLabels = collections.map(collectionAction);
+      const indexLabels = collections.flatMap(collection => (collection.indexes || []).map(indexAction));
+      return {
+         "nsAction": rollupAdvice(collectionLabels, { summarize }),
+         "idxAction": rollupAdvice(indexLabels, { summarize })
+      };
+   }
+
+   function dbPathAdvice(dbStats = {}, { summarizeIndexes = false } = {}) {
+      const databases = dbStats.databases || [];
+      const own = formatCompaction('dbPath', dbStats.storageSize, dbStats.freeStorageSize, {
+         "incomplete": dbStats.freeStorageComplete === false
+      });
+      const unmeasured = databases.length > 0 && databases.every(database =>
+         !(database.collections || []).length && countTotal(database.ncollections) > 0
+      );
+      if (unmeasured) {
+         return {
+            "nsAction": rollupAdvice([], { own }),
+            "idxAction": summedQuiet(formatCompaction('index', dbStats.totalIndexSize, dbStats.totalIndexBytesReusable, {
+               "incomplete": dbStats.totalIndexBytesReusableComplete === false
+            }))
+         };
+      }
+      const collectionLabels = [];
+      const indexLabels = [];
+      databases.forEach(database => {
+         (database.collections || []).forEach(collection => {
+            collectionLabels.push(collectionAction(collection));
+            (collection.indexes || []).forEach(index => indexLabels.push(indexAction(index)));
+         });
+      });
+      return {
+         "nsAction": rollupAdvice(collectionLabels, { own, "summarize": false }),
+         "idxAction": rollupAdvice(indexLabels, { "summarize": summarizeIndexes })
+      };
+   }
+
+   function consumptionAdvice(stats = {}) {
+      /*
+       *  Total is not a resync target. Blank when this scope has targeted
+       *  work, including a dbPath resync already printed on All namespaces.
+       */
+      const path = dbPathAdvice(stats);
+      if (isWorkAction(path.nsAction) || isWorkAction(path.idxAction)) return '';
+      if (actionKey(path.nsAction) === '' || actionKey(path.idxAction) === '') return '';
+      const databases = stats.databases || [];
+      for (let i = 0; i < databases.length; i++) {
+         const row = databaseAdvice(databases[i], false);
+         if (isWorkAction(row.nsAction) || isWorkAction(row.idxAction)) return '';
+         if (actionKey(row.nsAction) === '' || actionKey(row.idxAction) === '') return '';
+      }
+      const labels = [];
+      databases.forEach(database => {
+         (database.collections || []).forEach(collection => {
+            labels.push(collectionAction(collection));
+            (collection.indexes || []).forEach(index => labels.push(indexAction(index)));
+         });
+      });
+      return rollupAdvice(labels, { "own": path.nsAction });
+   }
+
+   function clusterConsumptionAdvice(topology) {
+      const advice = mongodStatsNodes(topology).map(node => consumptionAdvice(node.stats || {}));
+      if (advice.some(label => actionKey(label) === '')) return '';
+      return rollupAdvice(advice);
+   }
+
+   function formatRatio(metric) {
+      /*
+       *  Pretty format compression ratio. Non-finite (÷0 from StorageMetrics.compression) → N/A.
+       *  Below 10, two decimals (2.51:1). Two digits, one decimal (25.1:1).
+       *  Three digits and above, no decimal (251:1). Trailing zeros are dropped.
+       */
+      const value = +metric;
+      if (!Number.isFinite(value)) return 'N/A ';
+      const abs = Math.abs(value);
+      let places = abs >= 100 ? 0 : abs >= 10 ? 1 : 2;
+      const rounded = Number(abs.toFixed(places));
+      if (places > 0 && rounded >= 100) places = 0;
+      else if (places > 1 && rounded >= 10) places = 1;
+      return `${Number.parseFloat(value.toFixed(places))}:1`;
+   }
+
+   function printRule(style = 'light', width = termWidth) {
+      const ch = (style === 'heavy') ? '═' : '━';
+      console.log(`[bright black]${ch.repeat(width)}[/]`);
+   }
+
+   function columnHeaders({ compaction = true } = {}) {
+      const head = `${'Data size'.padStart(dataWidth)} ${'Compression'.padStart(compressionWidth)} ${'Size on disk'.padStart(sizeWidth)} ${'Free / reuse'.padStart(freeWidth)} ${'Object count'.padStart(objectWidth)}`;
+      return compaction ? `${head}${'Action'.padStart(actionWidth + 1)}` : head;
+   }
+
+   function formatShardCounts(shards, counts) {
+      /*
+       *  Inline per-shard count map for rollup rows
+       */
+      return JSON.stringify(
+         shards.map((shard, i) => ({ [shard]: counts[i] })),
+         null, 3
+      ).replace(/(?:\n\s+)|(?:\n)/g, ' ');
+   }
+
+   function stripMarkupTags(str) {
+      return String(str == null ? '' : str).replace(/\[[a-zA-Z][a-zA-Z0-9 ]*\]|\[\/\]/g, '');
+   }
+
+   function codePointWidth(cp) {
+      if (!cp) return 0;
+      if (cp <= 0x1F || (cp >= 0x7F && cp <= 0x9F)) return 0;
+      if (cp === 0x200B || cp === 0x200C || cp === 0x200D || cp === 0xFEFF) return 0;
+      if (cp >= 0x300 && cp <= 0x36F) return 0;
+      if (cp >= 0xFE00 && cp <= 0xFE0F) return 0;
+      if (cp >= 0xE0100 && cp <= 0xE01EF) return 0;
+      if (cp >= 0x1100 && cp <= 0x115F) return 2;
+      if (cp >= 0x2329 && cp <= 0x232A) return 2;
+      if (cp >= 0x2E80 && cp <= 0xA4CF && cp !== 0x303F) return 2;
+      if (cp >= 0xAC00 && cp <= 0xD7A3) return 2;
+      if (cp >= 0xF900 && cp <= 0xFAFF) return 2;
+      if (cp >= 0xFE10 && cp <= 0xFE19) return 2;
+      if (cp >= 0xFE30 && cp <= 0xFE6F) return 2;
+      if (cp >= 0xFF00 && cp <= 0xFF60) return 2;
+      if (cp >= 0xFFE0 && cp <= 0xFFE6) return 2;
+      if (cp >= 0x1F000 && cp <= 0x1FFFF) return 2;
+      if (cp >= 0x2300 && cp <= 0x23FF) return 2;
+      if (cp >= 0x2600 && cp <= 0x27BF) return 2;
+      if (cp >= 0x2B00 && cp <= 0x2BFF) return 2;
+      return 1;
+   }
+
+   function visibleWidth(str) {
+      let w = 0;
+      for (const ch of stripMarkupTags(str)) w += codePointWidth(ch.codePointAt(0));
+      return w;
+   }
+
+   function padVisible(str, width, fill = ' ') {
+      str = String(str == null ? '' : str);
+      const w = visibleWidth(str);
+      if (w >= width) return str;
+      return str + String(fill).repeat(width - w);
+   }
+
+   function truncateLabel(label, maxLen, cutWidth) {
+      label = (label == null) ? '' : String(label);
+      if (visibleWidth(label) <= maxLen) return label;
+      const cut = (cutWidth != null) ? cutWidth : Math.max(0, maxLen - 1);
+      let out = '';
+      let w = 0;
+      for (const ch of label) {
+         const cw = codePointWidth(ch.codePointAt(0));
+         if (w + cw > cut) break;
+         out += ch;
+         w += cw;
+      }
+      return `${out}~`;
+   }
+
+   function formatCompressionCell(compression, compressor, dataSize) {
+      /*
+       *  A measured 0 ratio on an empty collection is the allocation unit,
+       *  not a compression result. The codec is the cell.
+       */
+      const abbr = (compressor == null || compressor === '')
+         ? ''
+         : ((compressor == 'snappy') ? 'snpy' : compressor);
+      const noPayload = dataSize != null && !(+dataSize > 0)
+         && Number.isFinite(+compression) && +compression === 0;
+      if (noPayload && abbr)
+         return abbr.padStart(compressionWidth);
+      if (!abbr)
+         return formatRatio(compression).padStart(compressionWidth);
+      return (formatRatio(compression) + abbr.padStart(abbr.length + 1)).padStart(compressionWidth);
+   }
+
+   function metricsCols({
+      dataSize = 0, compression = 0, compressor, storageSize = 0, freeStorageSize = 0,
+      objects, compaction = '———— ', mode = 'full', lowerBound = false,
+      stub = false, allocUnit, showCompaction = true
+   } = {}) {
+      /*
+       *  Shared metric columns: full NS row | index rollup | index detail row
+       *  Leaf storage (collection/index file) may display the WT min alloc; rollups do not.
+       *  Compaction is a rollup column; collection/index/namespace rows omit it
+       *  unless compactOnly.
+       */
+      const actionText = String(compaction || '');
+      const compactBit = !showCompaction
+         ? ''
+         : (actionText.trim()
+            ? ` [${compactionColour(actionText)}]${actionText.padStart(actionWidth)}[/]`
+            : ''.padStart(actionWidth + 1));
+      if (stub && mode !== 'indexRollup' && mode !== 'totalRow') {
+         /*
+          *  Unauthorized / unavailable is not a measured empty collection.
+          *  0 B and 0 objects would read as an empty WiredTiger file.
+          */
+         const naData = 'N/A'.padStart(dataWidth);
+         const naSize = 'N/A'.padStart(sizeWidth);
+         const naObj = 'N/A'.padStart(objectWidth);
+         const naRatio = 'N/A'.padStart(compressionWidth);
+         if (mode === 'indexRow')
+            return `${naData} ${formatFree(null)} ${''.padStart(objectWidth)}${compactBit}`;
+         return `${naData} ${naRatio} ${naSize} ${formatFree(null)} ${naObj}${compactBit}`;
+      }
+      if (mode === 'indexRow') {
+         return `${''.padStart(dataWidth)} ${''.padStart(compressionWidth)} ${formatStorageSize(storageSize, { stub, allocUnit }).padStart(sizeWidth)} ${formatFree(freeStorageSize, storageSize, { lowerBound })} ${''.padStart(objectWidth)}${compactBit}`;
+      }
+      if (mode === 'indexRollup') {
+         return `${''.padStart(dataWidth)} ${''.padStart(compressionWidth)} ${formatUnit(storageSize).padStart(sizeWidth)} ${formatFree(freeStorageSize, storageSize, { lowerBound })} ${''.padStart(objectWidth)}${compactBit}`;
+      }
+      if (mode === 'totalRow') {
+         const obj = formatGroupedCount(objects).padStart(objectWidth);
+         return `${''.padStart(dataWidth)} ${''.padStart(compressionWidth)} ${formatUnit(storageSize).padStart(sizeWidth)} ${formatFree(freeStorageSize, storageSize, { lowerBound })} ${obj}${compactBit}`;
+      }
+      const obj = formatGroupedCount(objects).padStart(objectWidth);
+      return `${formatUnit(dataSize).padStart(dataWidth)} ${formatCompressionCell(compression, compressor, dataSize)} ${formatStorageSize(storageSize, { stub, allocUnit }).padStart(sizeWidth)} ${formatFree(freeStorageSize, storageSize, { lowerBound })} ${obj}${compactBit}`;
+   }
+
+   function printRollupRows({
+      shards = [], dataSize, compression, storageSize, freeStorageSize, objects,
+      namespaces, nindexes, totalIndexSize, totalIndexBytesReusable,
+      nsLabel, idxLabel, nsAction = '', idxAction = '',
+      freeIncomplete = false, idxIncomplete = false, showCompaction = true
+   } = {}) {
+      /*
+       *  Shared DB / dbPath namespace + index subtotal rows (sharded or not).
+       *  nsAction / idxAction are the targeted rollup words. A blank action
+       *  means the work is on a narrower row.
+       */
+      const nsMetrics = metricsCols({
+         dataSize, compression, storageSize, freeStorageSize, objects, "compaction": nsAction,
+         "lowerBound": freeIncomplete, showCompaction
+      });
+      const idxMetrics = metricsCols({
+         "storageSize": totalIndexSize,
+         "freeStorageSize": totalIndexBytesReusable,
+         "compaction": idxAction,
+         "mode": 'indexRollup',
+         "lowerBound": idxIncomplete,
+         showCompaction
+      });
+      if (shards.length > 0 && Array.isArray(namespaces) && Array.isArray(nindexes)) {
+         console.log(`[bold][green]${nsLabel}:[/]`);
+         printStatsLine(nsMetrics);
+         console.log(formatShardCounts(shards, namespaces));
+         console.log(`[bold][green]${idxLabel}:[/]`);
+         printStatsLine(idxMetrics);
+         console.log(formatShardCounts(shards, nindexes));
+      } else {
+         console.log(`[bold][green]${nsLabel}:[/] [white]${JSON.stringify(namespaces)}[/]`);
+         printStatsLine(nsMetrics);
+         console.log(`[bold][green]${idxLabel}:[/] [white]${JSON.stringify(nindexes)}[/]`);
+         printStatsLine(idxMetrics);
+      }
+   }
+
+   function printCollHeader(collTotal = 0) {
+      printRule('light');
+      console.log(`[bold][green]Collections:[/] ${collTotal}`);
+      return;
+   }
+
+   function printStatsLine(metrics) {
+      console.log(`${statsIndent}${metrics}`);
+   }
+
+   function printColumnHeader({ compaction = true } = {}) {
+      printStatsLine(`[bold][green]${columnHeaders({ compaction })}[/]`);
+   }
+
+   function printNSHeader(nsTotal = 0, { leadBlank = true } = {}) {
+      if (leadBlank) console.log('');
+      printRule('heavy');
+      console.log(`[bold][green]Namespaces (collections): ${nsTotal}[/]`);
+      printColumnHeader({ "compaction": leafCompactionColumns() });
+      return;
+   }
+
+   function printCollection(collection = {}) {
+      const { name, dataSize, compression, compressor, storageSize, freeStorageSize, objects, allocUnit, internalPageSize } = collection;
+      const stub = isUnauthorizedCollection({ name }) || isUnavailableCollection({ name });
+      const incomplete = collection.freeStorageComplete === false;
+      const compaction = collectionAction(collection);
+      printRule('light');
+      console.log(`╰>[cyan] ${name}[/]`);
+      printStatsLine(metricsCols({ dataSize, compression, compressor, storageSize, freeStorageSize, objects, compaction, stub, "allocUnit": allocUnit || internalPageSize, "lowerBound": incomplete, "showCompaction": leafCompactionColumns() }));
+      return;
+   }
+
+   function printNamespace(namespace = {}) {
+      const { namespace: ns, name, dataSize, compression, compressor, storageSize, freeStorageSize, objects, allocUnit, internalPageSize } = namespace;
+      const stub = isUnauthorizedCollection({ "name": name || ns }) || isUnavailableCollection({ "name": name || ns });
+      const incomplete = namespace.freeStorageComplete === false;
+      const compaction = collectionAction(namespace);
+      printRule('light');
+      console.log(`╰>[cyan] ${ns}[/]`);
+      printStatsLine(metricsCols({ dataSize, compression, compressor, storageSize, freeStorageSize, objects, compaction, stub, "allocUnit": allocUnit || internalPageSize, "lowerBound": incomplete, "showCompaction": leafCompactionColumns() }));
+      return;
+   }
+
+   function printViewHeader(viewTotal = 0) {
+      printRule('light');
+      console.log(`[bold][green]Views:[/] ${viewTotal}`);
+      return;
+   }
+
+   function printView(viewName = 'unknown') {
+      printRule('light');
+      console.log(`╰>[cyan] ${viewName}[/]`);
+      return;
+   }
+
+   function printIndex(index = {}) {
+      const { name, storageSize, freeStorageSize } = index;
+      const incomplete = index.freeStorageComplete === false;
+      const compaction = indexAction(index);
+      console.log(`  [bright black]${'━'.repeat(Math.max(0, termWidth - 2))}[/]`);
+      console.log(`  ╰» ${name}`);
+      printStatsLine(metricsCols({ storageSize, freeStorageSize, compaction, "mode": 'indexRow', "lowerBound": incomplete, "showCompaction": leafCompactionColumns() }));
+      return;
+   }
+
+   function printDbHeader({ name } = {}, { leadBlank = true } = {}) {
+      if (leadBlank) console.log('');
+      printRule('heavy');
+      console.log(`[bold][green]Database:[/] [cyan]${name || ''}[/]`);
+      printColumnHeader({ "compaction": dbTableCompactionColumns() });
+      return;
+   }
+
+   function printDb(database = {}, { header = false } = {}) {
+      const {
+         shards, dataSize, compression, storageSize, freeStorageSize, objects, namespaces, nindexes, totalIndexSize, totalIndexBytesReusable,
+         freeStorageComplete, totalIndexBytesReusableComplete
+      } = database;
+      const advice = databaseAdvice(database, outputVerbosity() === 'summary');
+      printRule('light');
+      /*
+       *  Summary prints this header on the database banner, then the rollup.
+       *  Full listings put collections between that banner and the subtotals,
+       *  so the header is repeated here.
+       */
+      if (header) printColumnHeader({ "compaction": dbTableCompactionColumns() });
+      printRollupRows({
+         shards, dataSize, compression, storageSize, freeStorageSize, objects,
+         namespaces, nindexes, totalIndexSize, totalIndexBytesReusable,
+         "nsLabel": 'Namespaces subtotal',
+         "idxLabel": 'Indexes subtotal',
+         "nsAction": advice.nsAction,
+         "idxAction": advice.idxAction,
+         "freeIncomplete": freeStorageComplete === false,
+         "idxIncomplete": totalIndexBytesReusableComplete === false,
+         "showCompaction": dbTableCompactionColumns()
+      });
+      printRule('heavy');
+      return;
+   }
+
+   function printFreeStorageFootnote({
+      freeStorageSize, totalIndexBytesReusable,
+      freeStorageSizeSource, totalIndexBytesReusableSource,
+      freeStorageComplete, totalIndexBytesReusableComplete,
+      catalogCoverageComplete, databases
+   } = {}) {
+      const hide = hidesDbStatsFreeStorage();
+      const rolled = freeStorageSizeSource === 'collStatsRollup'
+         || totalIndexBytesReusableSource === 'collStatsRollup';
+      const incomplete = freeStorageComplete === false || totalIndexBytesReusableComplete === false;
+      const unknown = !freeStorageKnown(freeStorageSize) || !freeStorageKnown(totalIndexBytesReusable);
+      const listingIncomplete = catalogCoverageComplete === false
+         || (databases || []).some(d => d.catalogCoverageComplete === false);
+
+      if (hide && rolled && incomplete) {
+         printFoot('NOTE', '* Free blocks rolled up from collection WiredTiger stats; db.stats() omits reusable bytes on this tier. Totals may exclude unauthorized or filtered namespaces and are a lower bound.');
+         return;
+      }
+      if (hide && rolled) {
+         printFoot('NOTE', 'Free blocks rolled up from collection WiredTiger stats; db.stats() omits reusable bytes on this tier.');
+         return;
+      }
+      if (hide && unknown) {
+         printFoot('WARN', 'Free blocks / reuse unavailable (WiredTiger free-space stats hidden on this tier)');
+         return;
+      }
+      if (incomplete) {
+         printFoot('NOTE', '* Database and dbPath totals are a rollup of listed collections; they exclude filtered or unauthorized namespaces and are a lower bound.');
+         return;
+      }
+      if (listingIncomplete) {
+         printFoot('NOTE', 'Listed collections may omit filtered or unauthorized namespaces; database and dbPath totals are db.stats().');
+      }
+   }
+
+   function printDirectShardNotes(dbStats = {}) {
+      const warnings = dbStats.gatherWarnings || [];
+      warnings.forEach(w => {
+         if (!w || !w.code) return;
+         if (w.code === 'directShardOperationsAssumed') {
+            printFoot('NOTE', w.message);
+         } else if (w.code === 'directShardOperationsRequired'
+            || w.code === 'directShardOperationsRevokeFailed') {
+            printFoot('WARN', w.message);
+         }
+      });
+   }
+
+   function topologyDepthExpanded() {
+      return topologyDepth() === 'expanded';
+   }
+
+   function outputVerbosity() {
+      const v = String(outputOptions.verbosity || 'full').toLowerCase();
+      if (v === 'summary' || v === 'summaryidx' || v === 'compactonly') return v;
+      return 'full';
+   }
+
+   function leafCompactionColumns() {
+      /*
+       *  Compaction on collection/index/namespace rows (matches HTML).
+       *  compactOnly still filters which rows print.
+       */
+      return true;
+   }
+
+   function dbTableCompactionColumns() {
+      /*
+       *  Database-header tables keep Compaction aligned with leaf rows.
+       *  dbPath totals always print it via columnHeaders() default.
+       */
+      return true;
+   }
+
+   function limitN() {
+      const n = Math.floor(+limitOptions.n);
+      return (Number.isFinite(n) && n > 0) ? n : 0;
+   }
+
+   function limitFloor(key) {
+      const v = +limitOptions[key];
+      return (Number.isFinite(v) && v > 0) ? v : 0;
+   }
+
+   function limitActive() {
+      if (limitN() > 0) return true;
+      return ['dataSize', 'storageSize', 'freeStorageSize', 'reuse', 'compression', 'objects']
+         .some(key => limitFloor(key) > 0);
+   }
+
+   function reclaimableBytes(o = {}, kind = 'collection') {
+      if (kind === 'db') {
+         const a = freeStorageKnown(o.freeStorageSize) ? +o.freeStorageSize : null;
+         const b = freeStorageKnown(o.totalIndexBytesReusable) ? +o.totalIndexBytesReusable : null;
+         if (a == null && b == null) return null;
+         return (a || 0) + (b || 0);
+      }
+      return freeStorageKnown(o.freeStorageSize) ? +o.freeStorageSize : null;
+   }
+
+   function rowMeetsLimit(o = {}, kind = 'collection') {
+      const dataSize = limitFloor('dataSize');
+      const storageSize = limitFloor('storageSize');
+      const freeStorageSize = limitFloor('freeStorageSize');
+      let reuse = limitFloor('reuse');
+      const compression = limitFloor('compression');
+      const objects = limitFloor('objects');
+      if (kind === 'index') {
+         if (storageSize && !(+o.storageSize >= storageSize)) return false;
+         if (freeStorageSize) {
+            if (!freeStorageKnown(o.freeStorageSize) || !(+o.freeStorageSize >= freeStorageSize)) return false;
+         }
+         if (reuse) {
+            if (reuse > 1) reuse = reuse / 100;
+            const r = jsonReuse(o.freeStorageSize, o.storageSize);
+            if (r == null || !(r >= reuse)) return false;
+         }
+         return true;
+      }
+      if (dataSize && !(+o.dataSize >= dataSize)) return false;
+      if (storageSize && !(+o.storageSize >= storageSize)) return false;
+      if (freeStorageSize) {
+         const free = reclaimableBytes(o, kind);
+         if (free == null || !(free >= freeStorageSize)) return false;
+      }
+      if (reuse) {
+         if (reuse > 1) reuse = reuse / 100;
+         const r = jsonReuse(o.freeStorageSize, o.storageSize);
+         if (r == null || !(r >= reuse)) return false;
+      }
+      if (compression) {
+         const c = +o.compression;
+         if (!Number.isFinite(c) || !(c >= compression)) return false;
+      }
+      if (objects && !(+o.objects >= objects)) return false;
+      return true;
+   }
+
+   function printerSortSpec(type) {
+      const o = sortOptions[type] || {};
+      const key = Object.keys(o).find(k => o[k] !== 0);
+      if (key) return { "key": key, "dir": o[key] === -1 ? -1 : 1 };
+      if (type === 'namespace') return printerSortSpec('collection');
+      return null;
+   }
+
+   function printerHasSort(type) {
+      const o = sortOptions[type] || {};
+      return Object.keys(o).some(key => o[key] !== 0);
+   }
+
+   function printerRank(type) {
+      if (type === 'namespace' && printerHasSort('namespace')) return sortBy('namespace');
+      if (type === 'namespace' && printerHasSort('collection')) return sortBy('collection');
+      if (printerHasSort(type)) return sortBy(type);
+      const compactType = (type === 'namespace') ? 'collection' : type;
+      const freeCmp = compareBy(o => reclaimableBytes(o, compactType), -1);
+      const compactCmp = compareBy(o => compactionSortKey(o, compactType), -1);
+      return (a, b) => {
+         const byFree = freeCmp(a, b);
+         return byFree ? byFree : compactCmp(a, b);
+      };
+   }
+
+   function projectIndexes(collection = {}) {
+      const verb = outputVerbosity();
+      let indexes = collection.indexes || [];
+      if (verb === 'compactonly') indexes = indexes.filter(indexIsCompactable);
+      return indexes.filter(index => rowMeetsLimit(index, 'index'));
+   }
+
+   function projectDatabases(databases = []) {
+      let dbs = databases.filter(database => rowMeetsLimit(database, 'db'));
+      if (limitN() > 0) dbs = stableSort(dbs, printerRank('db')).slice(0, limitN());
+      return dbs;
+   }
+
+   function projectCollectionsByDatabase(dbStats = {}) {
+      const verb = outputVerbosity();
+      const rows = [];
+      (dbStats.databases || []).forEach(database => {
+         let collections = database.collections || [];
+         if (verb === 'compactonly') collections = collections.filter(collectionHasCompactable);
+         collections.forEach(collection => rows.push({ database, collection }));
+      });
+      const filtered = rows.filter(row => rowMeetsLimit(row.collection, 'collection'));
+      const ranked = (limitN() > 0)
+         ? stableSort(filtered, (a, b) => printerRank('collection')(a.collection, b.collection)).slice(0, limitN())
+         : filtered;
+      const grouped = [];
+      const seen = new Map();
+      ranked.forEach(({ database, collection }) => {
+         let group = seen.get(database);
+         if (!group) {
+            group = { database, "collections": [] };
+            seen.set(database, group);
+            grouped.push(group);
+         }
+         group.collections.push(collection);
+      });
+      return grouped;
+   }
+
+   function nodeDbPath(node) {
+      if (node && node.stats && node.stats.dbPath) return node.stats.dbPath;
+      return (node && node.dbPath) || '';
+   }
+
+   function nodeShardLabel(node = {}) {
+      if (isConfigSvrNode(node)) return 'config';
+      if (Array.isArray(node.shards) && node.shards.length === 1) return String(node.shards[0]);
+      return '';
+   }
+
+   function nodeIdentityFields(node = {}) {
+      return {
+         "host": String(node.instance || node.hostname || 'unknown'),
+         "role": String(node.role || ''),
+         "proc": String(node.proc || ''),
+         "shard": nodeShardLabel(node),
+         "path": String(nodeDbPath(node) || ''),
+         "connecting": node.connecting === true,
+         "error": node.error || ''
+      };
+   }
+
+   function formatNodeIdentity(node, { indent = '', layout = 'inline' } = {}) {
+      const f = nodeIdentityFields(node);
+      if (layout === 'stack') {
+         /*
+          *  Host on its own line. Role, Type, and dbPath follow, indented
+          *  six spaces. Shard is included when the node has one.
+          *  "* " on the connecting host, two spaces otherwise, so the
+          *  host names line up.
+          */
+         const mark = f.connecting ? '[green]*[/] ' : '  ';
+         const fieldIndent = '      ';
+         const field = (label, value) => `${fieldIndent}[bold][green]${label}:[/] [cyan]${value}[/]`;
+         const lines = [
+            `${indent}${mark}[cyan]${f.host}[/]`,
+            field('Role', f.role),
+            field('Type', f.proc)
+         ];
+         if (f.shard) lines.push(field('Shard', f.shard));
+         lines.push(field('dbPath', f.path));
+         if (f.error) lines.push(`${fieldIndent}[red]${f.error}[/]`);
+         return lines.join('\n');
+      }
+      /*
+       *  Node banner. Comma between fields, no column pad. The
+       *  connecting host keeps the star. An empty field is left out.
+       */
+      const parts = [];
+      if (f.host) parts.push(`[cyan]${f.host}[/]`);
+      const field = (label, value) => {
+         if (value) parts.push(`[bold][green]${label}:[/] [cyan]${value}[/]`);
+      };
+      field('Role', f.role);
+      field('Type', f.proc);
+      field('Shard', f.shard);
+      field('dbPath', f.path);
+      if (f.error) parts.push(`[red]${f.error}[/]`);
+      const star = f.connecting ? '[green]*[/] ' : '';
+      return `${indent}${star}${parts.join(', ')}`;
+   }
+
+   function printNodeBanner(node = {}) {
+      console.log('');
+      printRule('heavy');
+      console.log(`[bold][green]Node:[/] ${formatNodeIdentity(node)}`);
+   }
+
+   function isMongosNode(node = {}) {
+      return node.proc === 'mongos' || node.role === 'mongos';
+   }
+
+   function mongodStatsNodes(topology) {
+      return ((topology && topology.nodes) || []).filter(
+         node => node && node.stats && !isMongosNode(node)
+      );
+   }
+
+   function combinedStorageSize(stats = {}) {
+      return (+stats.storageSize || 0) + (+stats.totalIndexSize || 0);
+   }
+
+   function combinedFreeStorageSize(stats = {}) {
+      if (!freeStorageKnown(stats.freeStorageSize)
+         || !freeStorageKnown(stats.totalIndexBytesReusable)) return null;
+      return +stats.freeStorageSize + +stats.totalIndexBytesReusable;
+   }
+
+   function filesystemVolumeKey(node = {}) {
+      /*
+       *  Unique volume: host + db.stats() fsTotalSize. Dedicated storage per
+       *  host stays one key each. Co-located members on one disk collapse.
+       *  Strip :port — hostname may be hostInfo (bare) or serverStatus.host /
+       *  hello.me (host:port). Omit used bytes — sequential gathers drift.
+       */
+      const stats = node.stats || {};
+      const used = jsonNumber(stats.fsUsedSize);
+      const total = jsonNumber(stats.fsTotalSize);
+      if (used == null || total == null || !(total > 0)) return null;
+      const host = String(
+         hostNameFromHostPort(node.hostname)
+         || hostNameFromHostPort(node.instance)
+         || ''
+      ).trim().toLowerCase();
+      if (!host || host === 'unknown') return `instance:${node.instance}\0${total}`;
+      return `${host}\0${total}`;
+   }
+
+   function replicaGroupKey(node = {}, topology = {}) {
+      /*
+       *  One key per replica set. A shard id (or config) groups that set.
+       *  A plain replica set has no shard id; every member shares setName.
+       */
+      const shards = Array.isArray(node.shards)
+         ? node.shards.filter(id => id != null && String(id) !== '')
+         : [];
+      if (shards.length === 1) return `shard:${shards[0]}`;
+      if (node.configsvr) return 'shard:config';
+      const setName = topology.cluster && topology.cluster.setName;
+      return setName ? `set:${setName}` : 'set:replSet';
+   }
+
+   function roundedMean(values) {
+      const nums = values.filter(n => Number.isFinite(n));
+      if (!nums.length) return 0;
+      const sum = nums.reduce((a, b) => a + b, 0);
+      return Math.round(sum / nums.length);
+   }
+
+   function clusterObjectCount(nodes, topology) {
+      /*
+       *  Members of one replica set hold the same documents. Average those
+       *  counts and round. A sharded cluster sums the shard averages. CSRS
+       *  is its own set, added once.
+       */
+      const groups = new Map();
+      nodes.forEach(node => {
+         const key = replicaGroupKey(node, topology);
+         if (!groups.has(key)) groups.set(key, []);
+         const n = Number(node.stats && node.stats.objects);
+         if (Number.isFinite(n)) groups.get(key).push(n);
+      });
+      let total = 0;
+      groups.forEach(counts => { total += roundedMean(counts); });
+      return total;
+   }
+
+   function clusterConsumptionStats(topology) {
+      /*
+       *  Sum mongod dbPaths (shard replica copies, CSRS members). Skip mongos
+       *  so the router cluster-data aggregate is not added on top.
+       *  Filesystem used/capacity is unique host+fsTotalSize (shared disk
+       *  counted once). Size on disk still sums every dbPath.
+       *  Object count averages each replica set, then sums the sets.
+       */
+      const nodes = mongodStatsNodes(topology);
+      if (nodes.length < 2) return null;
+      const acc = {
+         "dataSize": 0,
+         "storageSize": 0,
+         "objects": 0,
+         "ncollections": 0,
+         "nviews": 0,
+         "namespaces": 0,
+         "nindexes": 0,
+         "totalIndexSize": 0,
+         "freeStorageSize": 0,
+         "totalIndexBytesReusable": 0,
+         "fsUsedSize": 0,
+         "fsTotalSize": 0,
+         "fsVolumeCount": 0,
+         "freeStorageComplete": true,
+         "totalIndexBytesReusableComplete": true,
+         "catalogCoverageComplete": true
+      };
+      let freeKnown = true, idxFreeKnown = true, fsKnown = true;
+      const seenVol = new Set();
+      nodes.forEach(node => {
+         const stats = node.stats;
+         acc.dataSize += +stats.dataSize || 0;
+         acc.storageSize += +stats.storageSize || 0;
+         acc.ncollections += countTotal(stats.ncollections);
+         acc.nviews += countTotal(stats.nviews);
+         acc.namespaces += countTotal(stats.namespaces);
+         acc.nindexes += countTotal(stats.nindexes);
+         acc.totalIndexSize += +stats.totalIndexSize || 0;
+         if (!freeStorageKnown(stats.freeStorageSize)) freeKnown = false;
+         else acc.freeStorageSize += +stats.freeStorageSize;
+         if (!freeStorageKnown(stats.totalIndexBytesReusable)) idxFreeKnown = false;
+         else acc.totalIndexBytesReusable += +stats.totalIndexBytesReusable;
+         if (stats.freeStorageComplete === false) acc.freeStorageComplete = false;
+         if (stats.totalIndexBytesReusableComplete === false) {
+            acc.totalIndexBytesReusableComplete = false;
+         }
+         if (stats.catalogCoverageComplete === false) acc.catalogCoverageComplete = false;
+         const key = filesystemVolumeKey(node);
+         if (key == null) fsKnown = false;
+         else if (!seenVol.has(key)) {
+            seenVol.add(key);
+            acc.fsUsedSize += jsonNumber(stats.fsUsedSize);
+            acc.fsTotalSize += jsonNumber(stats.fsTotalSize);
+         }
+      });
+      acc.objects = clusterObjectCount(nodes, topology);
+      acc.fsVolumeCount = seenVol.size;
+      if (!freeKnown) {
+         acc.freeStorageSize = null;
+         acc.freeStorageComplete = false;
+      }
+      if (!idxFreeKnown) {
+         acc.totalIndexBytesReusable = null;
+         acc.totalIndexBytesReusableComplete = false;
+      }
+      if (!fsKnown) {
+         acc.fsUsedSize = null;
+         acc.fsTotalSize = null;
+         acc.fsVolumeCount = 0;
+      }
+      acc.freeStorageSizeSource = freeKnown ? 'dbStats' : 'unknown';
+      acc.totalIndexBytesReusableSource = idxFreeKnown ? 'dbStats' : 'unknown';
+      return acc;
+   }
+
+   function printTotalConsumption(stats = {}, label = 'Total', compaction, { header = false } = {}) {
+      const storageSize = combinedStorageSize(stats);
+      const freeStorageSize = combinedFreeStorageSize(stats);
+      const incomplete = stats.freeStorageComplete === false
+         || stats.totalIndexBytesReusableComplete === false;
+      console.log(`[bold][green]${label}:[/]`);
+      if (header) printColumnHeader();
+      printStatsLine(metricsCols({
+         storageSize,
+         freeStorageSize,
+         "objects": stats.objects,
+         "compaction": compaction == null ? consumptionAdvice(stats) : compaction,
+         "mode": 'totalRow',
+         "lowerBound": incomplete
+      }));
+   }
+
+   function printFilesystemLine(stats = {}, label = 'Filesystem volume') {
+      const used = jsonNumber(stats.fsUsedSize);
+      const total = jsonNumber(stats.fsTotalSize);
+      if (used == null || total == null || !(total > 0)) return false;
+      const free = total - used;
+      const pct = formatPct(used, total).trim();
+      console.log(`[bold][green]${label}:[/]`);
+      console.log(`   [cyan]${formatUnit(used)}[/] used / [cyan]${formatUnit(total)}[/] capacity (${pct} used)`);
+      console.log(`   [cyan]${formatUnit(free)}[/] free`);
+      return true;
+   }
+
+   function clusterStorageScopeNote() {
+      /*
+       *  Footer copy for the cluster consumption rollup (tabular + HTML).
+       *  Size on disk / totalSize is WiredTiger collection+index files.
+       */
+      return 'These totals are WiredTiger collection and index storage. Logs, binaries, journals, and FTDC add further disk use.';
+   }
+
+   function printClusterConsumption(topology) {
+      const stats = clusterConsumptionStats(topology);
+      if (!stats) return false;
+      const n = mongodStatsNodes(topology).length;
+      console.log('');
+      printTotalConsumption(stats, `Cluster consumption (total, ${n} dbPaths)`, clusterConsumptionAdvice(topology), { "header": true });
+      printFoot('NOTE', clusterStorageScopeNote());
+      const vols = stats.fsVolumeCount;
+      const fsLabel = (vols > 0 && vols !== n)
+         ? `Filesystem volumes (${vols} unique)`
+         : 'Filesystem volumes';
+      printFilesystemLine(stats, fsLabel);
+      return true;
+   }
+
+   function printTopologyMembers(topology) {
+      const nodes = (topology && Array.isArray(topology.nodes)) ? topology.nodes : [];
+      if (!nodes.length) return false;
+      const cluster = topology.cluster || {};
+      const kind = cluster.kind || '';
+      const setName = cluster.setName;
+      if (kind === 'replSet') {
+         const name = setName || 'replSet';
+         console.log(`[bold][green]Replica set:[/] [cyan]${name}[/]  [bold][green]Members:[/] [cyan]${nodes.length}[/]  [bold][green]Version:[/] [cyan]${mongodVersionLabel()}[/]`);
+      } else if (kind === 'sharded') {
+         const shardIds = Array.isArray(cluster.shardIds) ? cluster.shardIds : [];
+         const shardsBit = shardIds.length ? `   [bold][green]Shards:[/] ${JSON.stringify(shardIds)}` : '';
+         const configBit = cluster.configSetName
+            ? `   [bold][green]Config:[/] [cyan]${cluster.configSetName}[/]`
+            : '';
+         console.log(`[bold][green]Sharded cluster[/]   [bold][green]Nodes:[/] [cyan]${nodes.length}[/]   [bold][green]Version:[/] [cyan]${mongodVersionLabel()}[/]${shardsBit}${configBit}`);
+      } else if (kind) {
+         console.log(`[bold][green]Topology:[/] [cyan]${kind}[/]   [bold][green]Nodes:[/] [cyan]${nodes.length}[/]   [bold][green]Version:[/] [cyan]${mongodVersionLabel()}[/]`);
+      } else {
+         console.log(`[bold][green]Nodes:[/] [cyan]${nodes.length}[/]   [bold][green]Version:[/] [cyan]${mongodVersionLabel()}[/]`);
+      }
+      const repl = kind === 'replSet';
+      nodes.forEach(node => {
+         console.log(formatNodeIdentity(node, {
+            "layout": 'stack',
+            "indent": repl ? ' ' : '  '
+         }));
+      });
+      return true;
+   }
+
+   function printDbPath(dbStats = {}, { hostLine = true, summarizeIndexes = false } = {}) {
+      const {
+         dbPath, shards = [], proc, hostname, compression, dataSize, storageSize, freeStorageSize, objects, namespaces, nindexes, totalIndexSize, totalIndexBytesReusable,
+         freeStorageComplete, totalIndexBytesReusableComplete
+      } = dbStats;
+      const advice = dbPathAdvice(dbStats, { summarizeIndexes });
+      console.log('');
+      printRule('heavy');
+      console.log('[bold][green]dbPath totals[/]');
+      printColumnHeader();
+      printRule('light');
+      printRollupRows({
+         shards, dataSize, compression, storageSize, freeStorageSize, objects,
+         namespaces, nindexes, totalIndexSize, totalIndexBytesReusable,
+         "nsLabel": 'All namespaces',
+         "idxLabel": 'All indexes',
+         "nsAction": advice.nsAction,
+         "idxAction": advice.idxAction,
+         "freeIncomplete": freeStorageComplete === false,
+         "idxIncomplete": totalIndexBytesReusableComplete === false
+      });
+      printTotalConsumption(dbStats);
+      printRule('heavy');
+      printFilesystemLine(dbStats);
+      const topology = dbStats.topology;
+      const nodeCount = (topology && Array.isArray(topology.nodes)) ? topology.nodes.length : 0;
+      if (hostLine) {
+         if (nodeCount > 1) {
+            printTopologyMembers(topology);
+            printClusterConsumption(topology);
+         } else {
+            console.log(`[bold][green]Hostname:[/] [cyan]${hostname}[/]   [bold][green]Type:[/] [cyan]${proc}[/]   [bold][green]Version:[/] [cyan]${mongodVersionLabel()}[/]   [bold][green]dbPath:[/] [cyan]${dbPath}[/]`);
+            if (shards.length > 0) {
+               console.log(`[bold][green]Shards:[/] ${JSON.stringify(shards)}`);
+            }
+         }
+      }
+      printFreeStorageFootnote(dbStats);
+      if (dbStats.catalogFallback === true) {
+         printFoot('NOTE', 'Catalog listing used listCollections; $listCatalog/$listClusterCatalog was unavailable or unauthorized.');
+      }
+      if (hostLine) printDirectShardNotes(dbStats);
+      printRule('heavy');
+      console.log('');
+      return;
+   }
+
+   function printGatherProfile(profile = {}) {
+      /*
+       *  Tabular/nsTable footer for output.profile. JSON/html carry the same
+       *  object on the contract.
+       */
+      if (!profile || !Array.isArray(profile.phases)) return;
+      const elapsed = Number.isFinite(+profile.elapsedMs) ? (+profile.elapsedMs / 1000).toFixed(1) : '--';
+      const pre = Number.isFinite(+profile.preGatherMs) ? (+profile.preGatherMs / 1000).toFixed(1) : '--';
+      const since = Number.isFinite(+profile.sinceScriptMs) ? (+profile.sinceScriptMs / 1000).toFixed(1) : '--';
+      console.log(`[cyan]PROFILE[/]  elapsed ${elapsed}s  preGather ${pre}s  sinceScript ${since}s  concurrency ${profile.concurrency}  catalog ${profile.catalogBuilder || '?'}  fallback=${profile.catalogFallback === true}`);
+      profile.phases.forEach(p => {
+         const bits = [`${p.ms}ms`];
+         if (p.node && p.node !== 'connecting') bits.push(p.node);
+         if (p.kind) bits.push(p.kind);
+         if (p.builder) bits.push(p.builder);
+         if (p.fallback === true) bits.push('fallback');
+         if (Number.isFinite(+p.n)) bits.push(`n=${p.n}`);
+         if (Number.isFinite(+p.count)) bits.push(`n=${p.count}`);
+         if (Number.isFinite(+p.concurrency)) bits.push(`run=${p.concurrency}`);
+         if (Number.isFinite(+p.entries)) bits.push(`entries=${p.entries}`);
+         console.log(`  ${String(p.name).padEnd(18)} ${bits.join('  ')}`);
+      });
+      const printDist = (label, dist, idKey) => {
+         if (!dist || !dist.n) return;
+         console.log(`  ${label.padEnd(18)} n=${dist.n}  min=${dist.minMs}  p50=${dist.p50Ms}  p95=${dist.p95Ms}  max=${dist.maxMs}  sum=${dist.sumMs}  overlap=${dist.overlap}x`);
+         (dist.slowest || []).slice(0, 8).forEach(s => {
+            const ident = s[idKey] || '';
+            console.log(`    ${String(s.ms).padStart(6)}ms  ${ident}${s.node && s.node !== 'connecting' ? '  ' + s.node : ''}`);
+         });
+      };
+      printDist('dbStats dist', profile.dbStats, 'db');
+      printDist('collStats dist', profile.collStats, 'ns');
+      console.log('');
+   }
+
+   /*
+    *  HTML
+    */
    function htmlEsc(s) {
       return String(s == null ? '' : s)
          .replace(/&/g, '&amp;')
@@ -3194,1047 +4693,6 @@
       return payload;
    }
 
-   function compareBy(keyOrGetter, dir = 1) {
-      /*
-       *  Comparator factory: string key or getter, dir 1|-1. Null/non-finite numerics sort last.
-       */
-      const get = (typeof keyOrGetter === 'function') ? keyOrGetter : (o => o[keyOrGetter]);
-      return (a, b) => {
-         const av = get(a), bv = get(b);
-         if (typeof av === 'string' && typeof bv === 'string')
-            return dir * av.localeCompare(bv);
-         const an = (av == null) ? NaN : +av, bn = (bv == null) ? NaN : +bv;
-         const aOk = Number.isFinite(an), bOk = Number.isFinite(bn);
-         if (aOk && bOk) return dir * (an - bn);
-         if (aOk !== bOk) return aOk ? -1 : 1; // finite before null/NaN
-         if (av == null && bv == null) return 0;
-         return dir * String(av).localeCompare(String(bv));
-      };
-   }
-
-   function stableSort(arr, cmp) {
-      /*
-       *  Non-mutating sort: toSorted on mongosh 2+, copy+.sort otherwise.
-       */
-      if (!Array.isArray(arr)) return arr;
-      return shellVer(2.0) ? arr.toSorted(cmp) : arr.slice().sort(cmp);
-   }
-
-   function sortBy(type) {
-      /*
-       *  Resolve options.sort[type] → comparator (first non-zero key wins).
-       *  reuse / idxReuse are free/storage ratios. compaction is the
-       *  compact/rebuild/resync/wait rank (N/A last).
-       */
-      const sortByType = sortOptions[type] || {};
-      const sortKey = Object.keys(sortByType).find(key => sortByType[key] !== 0) || 'name';
-      const dir = sortByType[sortKey] === -1 ? -1 : 1;
-      const indexRow = type === 'index';
-      const getters = {
-         "name": o => o.name,
-         "namespace": o => o.namespace,
-         "dataSize": o => o.dataSize,
-         "storageSize": o => o.storageSize,
-         "freeStorageSize": o => o.freeStorageSize,
-         "idxDataSize": o => {
-            const free = indexRow ? o.freeStorageSize : o.totalIndexBytesReusable;
-            const storage = indexRow ? o.storageSize : o.totalIndexSize;
-            if (!freeStorageKnown(free)) return null;
-            return +storage - +free;
-         },
-         "idxStorageSize": o => indexRow ? o.storageSize : o.totalIndexSize,
-         "idxFreeStorageSize": o => indexRow ? o.freeStorageSize : o.totalIndexBytesReusable,
-         "objects": o => o.objects,
-         "reuse": o => jsonReuse(o.freeStorageSize, o.storageSize),
-         "idxReuse": o => jsonReuse(o.totalIndexBytesReusable, o.totalIndexSize),
-         "compression": o => o.compression,
-         "compaction": o => compactionSortKey(o, type)
-      };
-
-      return compareBy(getters[sortKey] || getters.name, dir);
-   }
-
-   function formatUnit(metric) {
-      /*
-       *  Pretty format unit
-       */
-      return scaled.format(metric);
-   }
-
-   function formatGroupedCount(n) {
-      /*
-       *  Object counts group by thousands. JSON keeps the number.
-       */
-      if (n == null || n === '') return '';
-      if (typeof n === 'object' && typeof n.toNumber === 'function') n = n.toNumber();
-      const value = Number(n);
-      if (!Number.isFinite(value)) return String(n);
-      return value.toLocaleString('en-US');
-   }
-
-   function formatStorageSize(bytes, { stub = false, allocUnit } = {}) {
-      /*
-       *  On-disk size. Stubs stay 0. Measured empty WT tables display the allocation
-       *  unit (default 4 KiB). JSON keeps the measured number.
-       */
-      if (stub) return formatUnit(bytes == null ? 0 : bytes);
-      if (bytes == null || Number.isNaN(+bytes)) return formatUnit(0);
-      if (+bytes === 0) {
-         const unit = +allocUnit;
-         const floor = (Number.isFinite(unit) && unit > 0) ? unit : WIREDTIGER_MIN_ALLOC_SIZE;
-         return formatUnit(floor);
-      }
-      return formatUnit(bytes);
-   }
-
-   function formatPct(numerator = 0, denominator = 1) {
-      /*
-       *  One decimal. Integer part is two digits with a space, not a
-       *  leading zero: 5.0% → " 5.0%", 50.0% → "50.0%".
-       *  Zero/null/NaN denominator → N/A (not Infinity%/NaN%).
-       */
-      const num = +numerator, den = +denominator;
-      if (!Number.isFinite(num) || !Number.isFinite(den) || den === 0) return 'N/A';
-      const pct = (num / den) * 100;
-      if (!Number.isFinite(pct)) return 'N/A';
-      const sign = pct < 0 ? '-' : '';
-      const [ints, frac] = Math.abs(pct).toFixed(1).split('.');
-      return `${sign}${ints.padStart(2, ' ')}.${frac}%`;
-   }
-
-   function freeStorageKnown(bytes) {
-      return bytes != null && !Number.isNaN(+bytes);
-   }
-
-   function formatFree(bytes, storageSize, { lowerBound = false } = {}) {
-      /*
-       *  Free / reuse. Hidden WT free-space (Atlas M0/Flex) → N/A, not 0.
-       *  lowerBound: collStats rollup may omit unauthorized/filtered NS (*).
-       */
-      if (!freeStorageKnown(bytes)) {
-         return ('N/A / N/A').padStart(freeWidth);
-      }
-      const unit = formatUnit(bytes) + (lowerBound ? '*' : '');
-      return (unit + ' / ' + formatPct(bytes, storageSize)).padStart(freeWidth);
-   }
-
-   function compactionLegendItems() {
-      /*
-       *  Legend copy for tabular and HTML. Matches formatCompaction.
-       *  Printed once, before the first table.
-       */
-      return [
-         {
-            "key": "compact",
-            "text": "Collection or _id_ index: 20% (50% for _id_, or on 6.0+ the last shard-key index) and the 1 MiB floor on 8.0+. compact() includes every ready index."
-         },
-         {
-            "key": "rebuild",
-            "text": "Secondary index: drop and rebuild above 50% and the same floor."
-         },
-         {
-            "key": "wait",
-            "text": "local.oplog.rs meets the collection threshold. Leave it; wait for capped reuse."
-         },
-         {
-            "key": "resync",
-            "text": "dbPath collection storage is above 50% reusable. Initial sync is the reclaim."
-         },
-         {
-            "key": "————",
-            "text": "Below those thresholds, or not compactable. N/A means free space is unknown."
-         }
-      ];
-   }
-
-   function compactionColour(label) {
-      const key = String(label || '').trim();
-      const kinds = key.split(/\s+/).filter(part => part === 'rebuild' || part === 'compact' || part === 'wait' || part === 'resync');
-      const colourOf = (name) => {
-         if (name === 'compact') return 'green';
-         if (name === 'rebuild') return 'yellow';
-         if (name === 'wait') return 'bright black';
-         if (name === 'resync') return 'red';
-         return '';
-      };
-      if (kinds.length === 1) return colourOf(kinds[0]);
-      if (kinds.length > 1) return 'white';
-      if (key === 'compact') return 'green';
-      if (key === 'rebuild') return 'yellow';
-      if (key === 'wait') return 'bright black';
-      if (key === 'resync') return 'red';
-      if (key === 'N/A' || key === '————') return 'white';
-      return 'yellow';
-   }
-
-   function wrapLegendText(text, width) {
-      const words = String(text).split(/\s+/).filter(Boolean);
-      const lines = [];
-      let line = '';
-      words.forEach(word => {
-         const next = line ? `${line} ${word}` : word;
-         if (line && visibleWidth(next) > width) {
-            lines.push(line);
-            line = word;
-         } else {
-            line = next;
-         }
-      });
-      if (line) lines.push(line);
-      return lines.length ? lines : [''];
-   }
-
-   function printFoot(level, text) {
-      const warn = level === 'WARN';
-      const tag = warn ? '[WARN] ' : '[NOTE] ';
-      const open = warn ? '[red][WARN] ' : '[yellow][NOTE] ';
-      const hang = ' '.repeat(tag.length);
-      const colour = warn ? '[red]' : '[yellow]';
-      const width = Math.max(16, termWidth - tag.length);
-      wrapLegendText(text, width).forEach((line, i) => {
-         const lead = i === 0 ? open : `${colour}${hang}`;
-         console.log(`${lead}${line}[/]`);
-      });
-   }
-
-   function printCompactionLegend() {
-      const textWidth = Math.max(24, termWidth - 12);
-      console.log('');
-      printRule('light');
-      console.log('[bold][green]Compaction helper recommendations[/]');
-      compactionLegendItems().forEach(({ key, text }) => {
-         const colour = compactionColour(key);
-         wrapLegendText(text, textWidth).forEach((line, i) => {
-            const label = i === 0 ? padVisible(key, 8) : padVisible('', 8);
-            console.log(`  [${colour}]${label}[/]  ${line}`);
-         });
-      });
-      printRule('light');
-   }
-
-   function formatCompaction(kind, storageSize, freeStorageSize, { oplog = false, idIndex = false, shardKeyIndex = false, incomplete = false } = {}) {
-      if (!freeStorageKnown(freeStorageSize)) return 'N/A ';
-      if (kind === 'collection') {
-         if (oplog && compactionHelper('collection', storageSize, freeStorageSize)) return 'wait';
-         if (compactionHelper('collection', storageSize, freeStorageSize)) return 'compact';
-         return incomplete ? 'N/A ' : '———— ';
-      }
-      if (kind === 'index') {
-         // _id_ cannot be dropped. On FCV 6.0+ neither can the last remaining
-         // ranged shard-key index. Both are collection compact() at the index threshold.
-         if ((idIndex || shardKeyIndex) && compactionHelper('index', storageSize, freeStorageSize)) return 'compact';
-         if (compactionHelper('index', storageSize, freeStorageSize)) return 'rebuild';
-         return incomplete ? 'N/A ' : '———— ';
-      }
-      if (kind === 'dbPath') {
-         if (compactionHelper('dbPath', storageSize, freeStorageSize)) return 'resync';
-         return incomplete ? 'N/A ' : '———— ';
-      }
-      return incomplete ? 'N/A ' : '———— ';
-   }
-
-   function actionKey(label) {
-      return String(label || '').trim();
-   }
-
-   function isWorkAction(label) {
-      const key = actionKey(label);
-      return key === 'rebuild' || key === 'compact' || key === 'wait' || key === 'resync';
-   }
-
-   function indexAction(index = {}) {
-      return formatCompaction('index', index.storageSize, index.freeStorageSize, indexCompactionExtra(index));
-   }
-
-   function collectionAction(collection = {}) {
-      /*
-       *  compact() is the collection operation. It also rebuilds ready indexes,
-       *  so an index rebuild, an _id_ compact, or the last shard-key index
-       *  compact promotes the collection to compact.
-       *  wait on the oplog stays wait.
-       */
-      const own = formatCompaction('collection', collection.storageSize, collection.freeStorageSize, collectionCompactionExtra(collection));
-      if (actionKey(own) === 'wait' || actionKey(own) === 'compact') return own;
-      const promoted = (collection.indexes || []).some(index => {
-         const label = actionKey(indexAction(index));
-         return label === 'rebuild' || label === 'compact';
-      });
-      return promoted ? 'compact' : own;
-   }
-
-   function tallyActions(labels) {
-      const order = ['rebuild', 'compact', 'wait', 'resync'];
-      const counts = new Map();
-      (labels || []).forEach(label => {
-         const key = actionKey(label);
-         if (!order.includes(key)) return;
-         counts.set(key, (counts.get(key) || 0) + 1);
-      });
-      return order.filter(key => counts.has(key)).map(key => `${key} ×${counts.get(key)}`).join(' ');
-   }
-
-   function rollupAdvice(labels, { own = '', summarize = false } = {}) {
-      /*
-       *  An action on a rollup is only that row's own operation (dbPath resync).
-       *  Narrower work stays on the child rows. Summary, which hides those rows,
-       *  lists the targeted counts. Blank when the children are on the page.
-       *  ———— when every child is below its threshold.
-       */
-      if (isWorkAction(own)) return actionKey(own);
-      const works = (labels || []).map(actionKey).filter(isWorkAction);
-      if (!works.length) {
-         const keys = (labels || []).map(actionKey).filter(Boolean);
-         const ownKey = actionKey(own);
-         if (ownKey === 'N/A' && keys.every(key => key === 'N/A')) return 'N/A ';
-         if (keys.length && keys.every(key => key === 'N/A')) return 'N/A ';
-         return '———— ';
-      }
-      return summarize ? tallyActions(works) : '';
-   }
-
-   function summedQuiet(label) {
-      /*
-       *  topology.depth summary has db.stats() and no collection rows.
-       *  A summed compact or rebuild would widen the job. Leave the cell
-       *  blank. Quiet and unknown stay ———— or N/A.
-       */
-      return isWorkAction(label) ? '' : label;
-   }
-
-   function databaseAdvice(database = {}, summarize = false) {
-      const collections = database.collections || [];
-      const unmeasured = !collections.length && countTotal(database.ncollections) > 0;
-      if (unmeasured) {
-         return {
-            "nsAction": summedQuiet(formatCompaction('collection', database.storageSize, database.freeStorageSize, {
-               "incomplete": database.freeStorageComplete === false
-            })),
-            "idxAction": summedQuiet(formatCompaction('index', database.totalIndexSize, database.totalIndexBytesReusable, {
-               "incomplete": database.totalIndexBytesReusableComplete === false
-            }))
-         };
-      }
-      const collectionLabels = collections.map(collectionAction);
-      const indexLabels = collections.flatMap(collection => (collection.indexes || []).map(indexAction));
-      return {
-         "nsAction": rollupAdvice(collectionLabels, { summarize }),
-         "idxAction": rollupAdvice(indexLabels, { summarize })
-      };
-   }
-
-   function dbPathAdvice(dbStats = {}, { summarizeIndexes = false } = {}) {
-      const databases = dbStats.databases || [];
-      const own = formatCompaction('dbPath', dbStats.storageSize, dbStats.freeStorageSize, {
-         "incomplete": dbStats.freeStorageComplete === false
-      });
-      const unmeasured = databases.length > 0 && databases.every(database =>
-         !(database.collections || []).length && countTotal(database.ncollections) > 0
-      );
-      if (unmeasured) {
-         return {
-            "nsAction": rollupAdvice([], { own }),
-            "idxAction": summedQuiet(formatCompaction('index', dbStats.totalIndexSize, dbStats.totalIndexBytesReusable, {
-               "incomplete": dbStats.totalIndexBytesReusableComplete === false
-            }))
-         };
-      }
-      const collectionLabels = [];
-      const indexLabels = [];
-      databases.forEach(database => {
-         (database.collections || []).forEach(collection => {
-            collectionLabels.push(collectionAction(collection));
-            (collection.indexes || []).forEach(index => indexLabels.push(indexAction(index)));
-         });
-      });
-      return {
-         "nsAction": rollupAdvice(collectionLabels, { own, "summarize": false }),
-         "idxAction": rollupAdvice(indexLabels, { "summarize": summarizeIndexes })
-      };
-   }
-
-   function consumptionAdvice(stats = {}) {
-      /*
-       *  Total is not a resync target. Blank when this scope has targeted
-       *  work, including a dbPath resync already printed on All namespaces.
-       */
-      const path = dbPathAdvice(stats);
-      if (isWorkAction(path.nsAction) || isWorkAction(path.idxAction)) return '';
-      if (actionKey(path.nsAction) === '' || actionKey(path.idxAction) === '') return '';
-      const databases = stats.databases || [];
-      for (let i = 0; i < databases.length; i++) {
-         const row = databaseAdvice(databases[i], false);
-         if (isWorkAction(row.nsAction) || isWorkAction(row.idxAction)) return '';
-         if (actionKey(row.nsAction) === '' || actionKey(row.idxAction) === '') return '';
-      }
-      const labels = [];
-      databases.forEach(database => {
-         (database.collections || []).forEach(collection => {
-            labels.push(collectionAction(collection));
-            (collection.indexes || []).forEach(index => labels.push(indexAction(index)));
-         });
-      });
-      return rollupAdvice(labels, { "own": path.nsAction });
-   }
-
-   function clusterConsumptionAdvice(topology) {
-      const advice = mongodStatsNodes(topology).map(node => consumptionAdvice(node.stats || {}));
-      if (advice.some(label => actionKey(label) === '')) return '';
-      return rollupAdvice(advice);
-   }
-
-   function jsonAction(label) {
-      const key = actionKey(label);
-      return isWorkAction(key) ? key : null;
-   }
-
-   function rankCompactionLabel(label) {
-      /*
-       *  Higher = stronger recommendation. N/A and unknown sort last.
-       *  Rank is for sort only. The printed rollup does not use it.
-       */
-      const key = actionKey(label);
-      if (key === 'resync') return 4;
-      if (key === 'rebuild') return 3;
-      if (key === 'compact') return 2;
-      if (key === 'wait') return 1;
-      if (key === '————') return 0;
-      return null;
-   }
-
-   function compactionSortKey(o = {}, type = 'collection') {
-      if (type === 'db') {
-         const collections = o.collections || [];
-         const unmeasured = !collections.length && countTotal(o.ncollections) > 0;
-         if (!unmeasured) {
-            const ranks = [];
-            collections.forEach(collection => {
-               ranks.push(rankCompactionLabel(collectionAction(collection)));
-               (collection.indexes || []).forEach(index => ranks.push(rankCompactionLabel(indexAction(index))));
-            });
-            const known = ranks.filter(rank => rank != null);
-            if (!known.length) return null;
-            return Math.max.apply(null, known);
-         }
-         const ns = rankCompactionLabel(formatCompaction('collection', o.storageSize, o.freeStorageSize, {
-            "incomplete": o.freeStorageComplete === false
-         }));
-         const idx = rankCompactionLabel(formatCompaction('index', o.totalIndexSize, o.totalIndexBytesReusable, {
-            "incomplete": o.totalIndexBytesReusableComplete === false
-         }));
-         if (ns == null && idx == null) return null;
-         return Math.max(ns == null ? 0 : ns, idx == null ? 0 : idx);
-      }
-      if (type === 'index') return rankCompactionLabel(indexAction(o));
-      return rankCompactionLabel(collectionAction(o));
-   }
-
-   function formatRatio(metric) {
-      /*
-       *  Pretty format compression ratio. Non-finite (÷0 from StorageMetrics.compression) → N/A.
-       *  Below 10, two decimals (2.51:1). Two digits, one decimal (25.1:1).
-       *  Three digits and above, no decimal (251:1). Trailing zeros are dropped.
-       */
-      const value = +metric;
-      if (!Number.isFinite(value)) return 'N/A ';
-      const abs = Math.abs(value);
-      let places = abs >= 100 ? 0 : abs >= 10 ? 1 : 2;
-      const rounded = Number(abs.toFixed(places));
-      if (places > 0 && rounded >= 100) places = 0;
-      else if (places > 1 && rounded >= 10) places = 1;
-      return `${Number.parseFloat(value.toFixed(places))}:1`;
-   }
-
-   function printRule(style = 'light', width = termWidth) {
-      const ch = (style === 'heavy') ? '═' : '━';
-      console.log(`[bright black]${ch.repeat(width)}[/]`);
-   }
-
-   function columnHeaders({ compaction = true } = {}) {
-      const head = `${'Data size'.padStart(dataWidth)} ${'Compression'.padStart(compressionWidth)} ${'Size on disk'.padStart(sizeWidth)} ${'Free / reuse'.padStart(freeWidth)} ${'Object count'.padStart(objectWidth)}`;
-      return compaction ? `${head}${'Action'.padStart(actionWidth + 1)}` : head;
-   }
-
-   function formatShardCounts(shards, counts) {
-      /*
-       *  Inline per-shard count map for rollup rows
-       */
-      return JSON.stringify(
-         shards.map((shard, i) => ({ [shard]: counts[i] })),
-         null, 3
-      ).replace(/(?:\n\s+)|(?:\n)/g, ' ');
-   }
-
-   function stripMarkupTags(str) {
-      return String(str == null ? '' : str).replace(/\[[a-zA-Z][a-zA-Z0-9 ]*\]|\[\/\]/g, '');
-   }
-
-   function codePointWidth(cp) {
-      if (!cp) return 0;
-      if (cp <= 0x1F || (cp >= 0x7F && cp <= 0x9F)) return 0;
-      if (cp === 0x200B || cp === 0x200C || cp === 0x200D || cp === 0xFEFF) return 0;
-      if (cp >= 0x300 && cp <= 0x36F) return 0;
-      if (cp >= 0xFE00 && cp <= 0xFE0F) return 0;
-      if (cp >= 0xE0100 && cp <= 0xE01EF) return 0;
-      if (cp >= 0x1100 && cp <= 0x115F) return 2;
-      if (cp >= 0x2329 && cp <= 0x232A) return 2;
-      if (cp >= 0x2E80 && cp <= 0xA4CF && cp !== 0x303F) return 2;
-      if (cp >= 0xAC00 && cp <= 0xD7A3) return 2;
-      if (cp >= 0xF900 && cp <= 0xFAFF) return 2;
-      if (cp >= 0xFE10 && cp <= 0xFE19) return 2;
-      if (cp >= 0xFE30 && cp <= 0xFE6F) return 2;
-      if (cp >= 0xFF00 && cp <= 0xFF60) return 2;
-      if (cp >= 0xFFE0 && cp <= 0xFFE6) return 2;
-      if (cp >= 0x1F000 && cp <= 0x1FFFF) return 2;
-      if (cp >= 0x2300 && cp <= 0x23FF) return 2;
-      if (cp >= 0x2600 && cp <= 0x27BF) return 2;
-      if (cp >= 0x2B00 && cp <= 0x2BFF) return 2;
-      return 1;
-   }
-
-   function visibleWidth(str) {
-      let w = 0;
-      for (const ch of stripMarkupTags(str)) w += codePointWidth(ch.codePointAt(0));
-      return w;
-   }
-
-   function padVisible(str, width, fill = ' ') {
-      str = String(str == null ? '' : str);
-      const w = visibleWidth(str);
-      if (w >= width) return str;
-      return str + String(fill).repeat(width - w);
-   }
-
-   function truncateLabel(label, maxLen, cutWidth) {
-      label = (label == null) ? '' : String(label);
-      if (visibleWidth(label) <= maxLen) return label;
-      const cut = (cutWidth != null) ? cutWidth : Math.max(0, maxLen - 1);
-      let out = '';
-      let w = 0;
-      for (const ch of label) {
-         const cw = codePointWidth(ch.codePointAt(0));
-         if (w + cw > cut) break;
-         out += ch;
-         w += cw;
-      }
-      return `${out}~`;
-   }
-
-   function formatCompressionCell(compression, compressor, dataSize) {
-      /*
-       *  A measured 0 ratio on an empty collection is the allocation unit,
-       *  not a compression result. The codec is the cell.
-       */
-      const abbr = (compressor == null || compressor === '')
-         ? ''
-         : ((compressor == 'snappy') ? 'snpy' : compressor);
-      const noPayload = dataSize != null && !(+dataSize > 0)
-         && Number.isFinite(+compression) && +compression === 0;
-      if (noPayload && abbr)
-         return abbr.padStart(compressionWidth);
-      if (!abbr)
-         return formatRatio(compression).padStart(compressionWidth);
-      return (formatRatio(compression) + abbr.padStart(abbr.length + 1)).padStart(compressionWidth);
-   }
-
-   function metricsCols({
-      dataSize = 0, compression = 0, compressor, storageSize = 0, freeStorageSize = 0,
-      objects, compaction = '———— ', mode = 'full', lowerBound = false,
-      stub = false, allocUnit, showCompaction = true
-   } = {}) {
-      /*
-       *  Shared metric columns: full NS row | index rollup | index detail row
-       *  Leaf storage (collection/index file) may display the WT min alloc; rollups do not.
-       *  Compaction is a rollup column; collection/index/namespace rows omit it
-       *  unless compactOnly.
-       */
-      const actionText = String(compaction || '');
-      const compactBit = !showCompaction
-         ? ''
-         : (actionText.trim()
-            ? ` [${compactionColour(actionText)}]${actionText.padStart(actionWidth)}[/]`
-            : ''.padStart(actionWidth + 1));
-      if (stub && mode !== 'indexRollup' && mode !== 'totalRow') {
-         /*
-          *  Unauthorized / unavailable is not a measured empty collection.
-          *  0 B and 0 objects would read as an empty WiredTiger file.
-          */
-         const naData = 'N/A'.padStart(dataWidth);
-         const naSize = 'N/A'.padStart(sizeWidth);
-         const naObj = 'N/A'.padStart(objectWidth);
-         const naRatio = 'N/A'.padStart(compressionWidth);
-         if (mode === 'indexRow')
-            return `${naData} ${formatFree(null)} ${''.padStart(objectWidth)}${compactBit}`;
-         return `${naData} ${naRatio} ${naSize} ${formatFree(null)} ${naObj}${compactBit}`;
-      }
-      if (mode === 'indexRow') {
-         return `${''.padStart(dataWidth)} ${''.padStart(compressionWidth)} ${formatStorageSize(storageSize, { stub, allocUnit }).padStart(sizeWidth)} ${formatFree(freeStorageSize, storageSize, { lowerBound })} ${''.padStart(objectWidth)}${compactBit}`;
-      }
-      if (mode === 'indexRollup') {
-         return `${''.padStart(dataWidth)} ${''.padStart(compressionWidth)} ${formatUnit(storageSize).padStart(sizeWidth)} ${formatFree(freeStorageSize, storageSize, { lowerBound })} ${''.padStart(objectWidth)}${compactBit}`;
-      }
-      if (mode === 'totalRow') {
-         const obj = formatGroupedCount(objects).padStart(objectWidth);
-         return `${''.padStart(dataWidth)} ${''.padStart(compressionWidth)} ${formatUnit(storageSize).padStart(sizeWidth)} ${formatFree(freeStorageSize, storageSize, { lowerBound })} ${obj}${compactBit}`;
-      }
-      const obj = formatGroupedCount(objects).padStart(objectWidth);
-      return `${formatUnit(dataSize).padStart(dataWidth)} ${formatCompressionCell(compression, compressor, dataSize)} ${formatStorageSize(storageSize, { stub, allocUnit }).padStart(sizeWidth)} ${formatFree(freeStorageSize, storageSize, { lowerBound })} ${obj}${compactBit}`;
-   }
-
-   function printRollupRows({
-      shards = [], dataSize, compression, storageSize, freeStorageSize, objects,
-      namespaces, nindexes, totalIndexSize, totalIndexBytesReusable,
-      nsLabel, idxLabel, nsAction = '', idxAction = '',
-      freeIncomplete = false, idxIncomplete = false, showCompaction = true
-   } = {}) {
-      /*
-       *  Shared DB / dbPath namespace + index subtotal rows (sharded or not).
-       *  nsAction / idxAction are the targeted rollup words. A blank action
-       *  means the work is on a narrower row.
-       */
-      const nsMetrics = metricsCols({
-         dataSize, compression, storageSize, freeStorageSize, objects, "compaction": nsAction,
-         "lowerBound": freeIncomplete, showCompaction
-      });
-      const idxMetrics = metricsCols({
-         "storageSize": totalIndexSize,
-         "freeStorageSize": totalIndexBytesReusable,
-         "compaction": idxAction,
-         "mode": 'indexRollup',
-         "lowerBound": idxIncomplete,
-         showCompaction
-      });
-      if (shards.length > 0 && Array.isArray(namespaces) && Array.isArray(nindexes)) {
-         console.log(`[bold][green]${nsLabel}:[/]`);
-         printStatsLine(nsMetrics);
-         console.log(formatShardCounts(shards, namespaces));
-         console.log(`[bold][green]${idxLabel}:[/]`);
-         printStatsLine(idxMetrics);
-         console.log(formatShardCounts(shards, nindexes));
-      } else {
-         console.log(`[bold][green]${nsLabel}:[/] [white]${JSON.stringify(namespaces)}[/]`);
-         printStatsLine(nsMetrics);
-         console.log(`[bold][green]${idxLabel}:[/] [white]${JSON.stringify(nindexes)}[/]`);
-         printStatsLine(idxMetrics);
-      }
-   }
-
-   function printCollHeader(collTotal = 0) {
-      printRule('light');
-      console.log(`[bold][green]Collections:[/] ${collTotal}`);
-      return;
-   }
-
-   function printStatsLine(metrics) {
-      console.log(`${statsIndent}${metrics}`);
-   }
-
-   function printColumnHeader({ compaction = true } = {}) {
-      printStatsLine(`[bold][green]${columnHeaders({ compaction })}[/]`);
-   }
-
-   function printNSHeader(nsTotal = 0, { leadBlank = true } = {}) {
-      if (leadBlank) console.log('');
-      printRule('heavy');
-      console.log(`[bold][green]Namespaces (collections): ${nsTotal}[/]`);
-      printColumnHeader({ "compaction": leafCompactionColumns() });
-      return;
-   }
-
-   function printCollection(collection = {}) {
-      const { name, dataSize, compression, compressor, storageSize, freeStorageSize, objects, allocUnit, internalPageSize } = collection;
-      const stub = isUnauthorizedCollection({ name }) || isUnavailableCollection({ name });
-      const incomplete = collection.freeStorageComplete === false;
-      const compaction = collectionAction(collection);
-      printRule('light');
-      console.log(`╰>[cyan] ${name}[/]`);
-      printStatsLine(metricsCols({ dataSize, compression, compressor, storageSize, freeStorageSize, objects, compaction, stub, "allocUnit": allocUnit || internalPageSize, "lowerBound": incomplete, "showCompaction": leafCompactionColumns() }));
-      return;
-   }
-
-   function printNamespace(namespace = {}) {
-      const { namespace: ns, name, dataSize, compression, compressor, storageSize, freeStorageSize, objects, allocUnit, internalPageSize } = namespace;
-      const stub = isUnauthorizedCollection({ "name": name || ns }) || isUnavailableCollection({ "name": name || ns });
-      const incomplete = namespace.freeStorageComplete === false;
-      const compaction = collectionAction(namespace);
-      printRule('light');
-      console.log(`╰>[cyan] ${ns}[/]`);
-      printStatsLine(metricsCols({ dataSize, compression, compressor, storageSize, freeStorageSize, objects, compaction, stub, "allocUnit": allocUnit || internalPageSize, "lowerBound": incomplete, "showCompaction": leafCompactionColumns() }));
-      return;
-   }
-
-   function printViewHeader(viewTotal = 0) {
-      printRule('light');
-      console.log(`[bold][green]Views:[/] ${viewTotal}`);
-      return;
-   }
-
-   function printView(viewName = 'unknown') {
-      printRule('light');
-      console.log(`╰>[cyan] ${viewName}[/]`);
-      return;
-   }
-
-   function printIndex(index = {}) {
-      const { name, storageSize, freeStorageSize } = index;
-      const incomplete = index.freeStorageComplete === false;
-      const compaction = indexAction(index);
-      console.log(`  [bright black]${'━'.repeat(Math.max(0, termWidth - 2))}[/]`);
-      console.log(`  ╰» ${name}`);
-      printStatsLine(metricsCols({ storageSize, freeStorageSize, compaction, "mode": 'indexRow', "lowerBound": incomplete, "showCompaction": leafCompactionColumns() }));
-      return;
-   }
-
-   function printDbHeader({ name } = {}, { leadBlank = true } = {}) {
-      if (leadBlank) console.log('');
-      printRule('heavy');
-      console.log(`[bold][green]Database:[/] [cyan]${name || ''}[/]`);
-      printColumnHeader({ "compaction": dbTableCompactionColumns() });
-      return;
-   }
-
-   function printDb(database = {}, { header = false } = {}) {
-      const {
-         shards, dataSize, compression, storageSize, freeStorageSize, objects, namespaces, nindexes, totalIndexSize, totalIndexBytesReusable,
-         freeStorageComplete, totalIndexBytesReusableComplete
-      } = database;
-      const advice = databaseAdvice(database, outputVerbosity() === 'summary');
-      printRule('light');
-      /*
-       *  Summary prints this header on the database banner, then the rollup.
-       *  Full listings put collections between that banner and the subtotals,
-       *  so the header is repeated here.
-       */
-      if (header) printColumnHeader({ "compaction": dbTableCompactionColumns() });
-      printRollupRows({
-         shards, dataSize, compression, storageSize, freeStorageSize, objects,
-         namespaces, nindexes, totalIndexSize, totalIndexBytesReusable,
-         "nsLabel": 'Namespaces subtotal',
-         "idxLabel": 'Indexes subtotal',
-         "nsAction": advice.nsAction,
-         "idxAction": advice.idxAction,
-         "freeIncomplete": freeStorageComplete === false,
-         "idxIncomplete": totalIndexBytesReusableComplete === false,
-         "showCompaction": dbTableCompactionColumns()
-      });
-      printRule('heavy');
-      return;
-   }
-
-   function printFreeStorageFootnote({
-      freeStorageSize, totalIndexBytesReusable,
-      freeStorageSizeSource, totalIndexBytesReusableSource,
-      freeStorageComplete, totalIndexBytesReusableComplete,
-      catalogCoverageComplete, databases
-   } = {}) {
-      const hide = hidesDbStatsFreeStorage();
-      const rolled = freeStorageSizeSource === 'collStatsRollup'
-         || totalIndexBytesReusableSource === 'collStatsRollup';
-      const incomplete = freeStorageComplete === false || totalIndexBytesReusableComplete === false;
-      const unknown = !freeStorageKnown(freeStorageSize) || !freeStorageKnown(totalIndexBytesReusable);
-      const listingIncomplete = catalogCoverageComplete === false
-         || (databases || []).some(d => d.catalogCoverageComplete === false);
-
-      if (hide && rolled && incomplete) {
-         printFoot('NOTE', '* Free blocks rolled up from collection WiredTiger stats; db.stats() omits reusable bytes on this tier. Totals may exclude unauthorized or filtered namespaces and are a lower bound.');
-         return;
-      }
-      if (hide && rolled) {
-         printFoot('NOTE', 'Free blocks rolled up from collection WiredTiger stats; db.stats() omits reusable bytes on this tier.');
-         return;
-      }
-      if (hide && unknown) {
-         printFoot('WARN', 'Free blocks / reuse unavailable (WiredTiger free-space stats hidden on this tier)');
-         return;
-      }
-      if (incomplete) {
-         printFoot('NOTE', '* Database and dbPath totals are a rollup of listed collections; they exclude filtered or unauthorized namespaces and are a lower bound.');
-         return;
-      }
-      if (listingIncomplete) {
-         printFoot('NOTE', 'Listed collections may omit filtered or unauthorized namespaces; database and dbPath totals are db.stats().');
-      }
-   }
-
-   function topologyDepth() {
-      /*
-       *  One gather+printer depth. Cluster kind selects the walk.
-       *  replica / sharded / output.topology alias topology.depth.
-       */
-      if (String(outputOptions.topology || '').toLowerCase() === 'expanded') return 'expanded';
-      return resolveTopologyDepth(topologyOptions);
-   }
-
-   function isConfigSvrNode(node = {}) {
-      return node.configsvr === true
-         || (Array.isArray(node.shards) && node.shards.length === 1 && node.shards[0] === 'config');
-   }
-
-   function markMongosClusterData(topology) {
-      /*
-       *  When CSRS members are in the walk, mongos totals are
-       *  cluster data (no local/metadata). discover:false keeps config
-       *  on the router row.
-       */
-      if (!topology || topologyOptions.discover === false) return;
-      const connecting = topology.connecting;
-      if (!connecting || connecting.proc !== 'mongos') return;
-      const hasCsrs = ((topology.nodes || []).some(node =>
-         node && isConfigSvrNode(node) && node.connecting !== true
-      ));
-      if (!hasCsrs) return;
-      connecting.omitConfigDb = true;
-      connecting.dbPath = 'cluster data';
-   }
-
-   function currentAuthUser() {
-      try {
-         const cs = db.adminCommand({ "connectionStatus": 1 });
-         const users = (cs && cs.authInfo && cs.authInfo.authenticatedUsers) || [];
-         const u = users[0];
-         if (!u || !u.user) return null;
-         return { "user": u.user, "db": u.db || 'admin' };
-      } catch (_) {
-         return null;
-      }
-   }
-
-   function hasDirectShardOperationsRole(roles = []) {
-      return (roles || []).some(r => r && r.role === 'directShardOperations');
-   }
-
-   function directShardRoleHost(node) {
-      const host = node && node.instance;
-      if (!host || host === 'sharded' || host === 'serverless' || host === 'sharedTier') return '';
-      if (node.connecting === true || node.proc === 'mongos') return '';
-      return host;
-   }
-
-   function directShardRoleBook(topology) {
-      /*
-       *  One book for the walk. Null when this topology does not grant.
-       *  ready resolves after every tracked member has finished its attempt,
-       *  so a secondary does not read user databases before the role replicates.
-       */
-      if (!topology || (topology.cluster && topology.cluster.kind) !== 'sharded') return null;
-      if (typeof serverVer === 'function' && !serverVer('8.0')) return null;
-      const user = currentAuthUser();
-      if (!user) return null;
-      let remaining = (topology.nodes || []).filter(node => directShardRoleHost(node)).length;
-      let resolveReady;
-      const ready = new Promise(resolve => { resolveReady = resolve; });
-      if (remaining === 0) resolveReady();
-      return {
-         user,
-         "granted": 0,
-         "failed": 0,
-         "revokeFailed": [],
-         ready,
-         tracks(node) { return !!directShardRoleHost(node); },
-         arrive() {
-            remaining -= 1;
-            if (remaining <= 0) resolveReady();
-         }
-      };
-   }
-
-   async function directShardRoleOnSession(session, book, helloDoc, node) {
-      /*
-       *  Grant on this child session. connectionStatus is a driver command.
-       *  helloDoc is the probe connectAndGather already stored. A mongos
-       *  is not tracked. The attempt waits until every tracked member has
-       *  arrived, then the caller gathers.
-       */
-      const tracked = !!(book && typeof book.tracks === 'function' && book.tracks(node));
-      let status = 'skip';
-      try {
-         if (!tracked) return status;
-         if (!session || !session.db || !book.user) {
-            status = 'failed';
-            return status;
-         }
-         const admin = session.db.getSiblingDB('admin');
-         const cs = await awaitPlain(driverCommand(admin, { "connectionStatus": 1 })) || {};
-         const roles = (cs.authInfo && cs.authInfo.authenticatedUserRoles) || [];
-         if (hasDirectShardOperationsRole(roles)) {
-            status = 'already';
-            return status;
-         }
-         if (!helloDoc || !helloDoc.isWritablePrimary) {
-            status = 'not_primary';
-            return status;
-         }
-         const res = await awaitPlain(driverCommand(session.db.getSiblingDB(book.user.db), {
-            "grantRolesToUser": book.user.user,
-            "roles": [{ "role": 'directShardOperations', "db": 'admin' }],
-            "writeConcern": { "w": 'majority', "wtimeout": 10000 }
-         }));
-         status = (res && res.ok) ? 'granted' : 'failed';
-         return status;
-      } catch (e) {
-         const msg = (e && (e.errmsg || e.message)) || String(e);
-         status = /not writable primary|not master|not primary/i.test(msg) ? 'not_primary' : 'failed';
-         return status;
-      } finally {
-         if (tracked && book) {
-            if (status === 'granted') book.granted++;
-            else if (status === 'failed') book.failed++;
-            if (typeof book.arrive === 'function') book.arrive();
-            if (book.ready && typeof book.ready.then === 'function') await book.ready;
-         }
-      }
-   }
-
-   async function finishDirectShardRole(session, book, node, status) {
-      /*
-       *  Revoke on the same session that granted. already and not_primary
-       *  leave the user alone. granted was counted before the gather.
-       */
-      if (!session || !book || !book.user || status !== 'granted') return;
-      try {
-         const res = await awaitPlain(driverCommand(session.db.getSiblingDB(book.user.db), {
-            "revokeRolesFromUser": book.user.user,
-            "roles": [{ "role": 'directShardOperations', "db": 'admin' }],
-            "writeConcern": { "w": 'majority', "wtimeout": 10000 }
-         }));
-         if (res && res.ok) return;
-      } catch (_) { /* recorded below */ }
-      book.revokeFailed.push(node && node.instance);
-   }
-
-   function directShardRoleWarnings(book) {
-      const warnings = [];
-      if (!book) return warnings;
-      if (book.granted) {
-         warnings.push({
-            "code": 'directShardOperationsAssumed',
-            "message": 'Temporarily granted the directShardOperations role on shard-local users so MongoDB 8+ allows user-database dbStats on direct shard connections. The role is revoked after the walk.'
-         });
-      } else if (book.failed) {
-         warnings.push({
-            "code": 'directShardOperationsRequired',
-            "message": 'MongoDB 8+ rejected user-database dbStats on direct shard connections. Grant the built-in directShardOperations role on each shard-local user, or shard-local userAdmin was unable to grant it for this walk.'
-         });
-      }
-      for (const instance of book.revokeFailed || []) {
-         warnings.push({
-            "code": 'directShardOperationsRevokeFailed',
-            "message": `Failed to revoke the directShardOperations role on ${instance} after the walk. Revoke it on that shard-local user.`
-         });
-      }
-      return warnings;
-   }
-
-   function printDirectShardNotes(dbStats = {}) {
-      const warnings = dbStats.gatherWarnings || [];
-      warnings.forEach(w => {
-         if (!w || !w.code) return;
-         if (w.code === 'directShardOperationsAssumed') {
-            printFoot('NOTE', w.message);
-         } else if (w.code === 'directShardOperationsRequired'
-            || w.code === 'directShardOperationsRevokeFailed') {
-            printFoot('WARN', w.message);
-         }
-      });
-   }
-
-   function topologyDepthExpanded() {
-      return topologyDepth() === 'expanded';
-   }
-
-   function outputVerbosity() {
-      const v = String(outputOptions.verbosity || 'full').toLowerCase();
-      if (v === 'summary' || v === 'summaryidx' || v === 'compactonly') return v;
-      return 'full';
-   }
-
-   function leafCompactionColumns() {
-      /*
-       *  Compaction on collection/index/namespace rows (matches HTML).
-       *  compactOnly still filters which rows print.
-       */
-      return true;
-   }
-
-   function dbTableCompactionColumns() {
-      /*
-       *  Database-header tables keep Compaction aligned with leaf rows.
-       *  dbPath totals always print it via columnHeaders() default.
-       */
-      return true;
-   }
-
-   function limitN() {
-      const n = Math.floor(+limitOptions.n);
-      return (Number.isFinite(n) && n > 0) ? n : 0;
-   }
-
-   function limitFloor(key) {
-      const v = +limitOptions[key];
-      return (Number.isFinite(v) && v > 0) ? v : 0;
-   }
-
-   function limitActive() {
-      if (limitN() > 0) return true;
-      return ['dataSize', 'storageSize', 'freeStorageSize', 'reuse', 'compression', 'objects']
-         .some(key => limitFloor(key) > 0);
-   }
-
-   function reclaimableBytes(o = {}, kind = 'collection') {
-      if (kind === 'db') {
-         const a = freeStorageKnown(o.freeStorageSize) ? +o.freeStorageSize : null;
-         const b = freeStorageKnown(o.totalIndexBytesReusable) ? +o.totalIndexBytesReusable : null;
-         if (a == null && b == null) return null;
-         return (a || 0) + (b || 0);
-      }
-      return freeStorageKnown(o.freeStorageSize) ? +o.freeStorageSize : null;
-   }
-
-   function rowMeetsLimit(o = {}, kind = 'collection') {
-      const dataSize = limitFloor('dataSize');
-      const storageSize = limitFloor('storageSize');
-      const freeStorageSize = limitFloor('freeStorageSize');
-      let reuse = limitFloor('reuse');
-      const compression = limitFloor('compression');
-      const objects = limitFloor('objects');
-      if (kind === 'index') {
-         if (storageSize && !(+o.storageSize >= storageSize)) return false;
-         if (freeStorageSize) {
-            if (!freeStorageKnown(o.freeStorageSize) || !(+o.freeStorageSize >= freeStorageSize)) return false;
-         }
-         if (reuse) {
-            if (reuse > 1) reuse = reuse / 100;
-            const r = jsonReuse(o.freeStorageSize, o.storageSize);
-            if (r == null || !(r >= reuse)) return false;
-         }
-         return true;
-      }
-      if (dataSize && !(+o.dataSize >= dataSize)) return false;
-      if (storageSize && !(+o.storageSize >= storageSize)) return false;
-      if (freeStorageSize) {
-         const free = reclaimableBytes(o, kind);
-         if (free == null || !(free >= freeStorageSize)) return false;
-      }
-      if (reuse) {
-         if (reuse > 1) reuse = reuse / 100;
-         const r = jsonReuse(o.freeStorageSize, o.storageSize);
-         if (r == null || !(r >= reuse)) return false;
-      }
-      if (compression) {
-         const c = +o.compression;
-         if (!Number.isFinite(c) || !(c >= compression)) return false;
-      }
-      if (objects && !(+o.objects >= objects)) return false;
-      return true;
-   }
-
-   function printerSortSpec(type) {
-      const o = sortOptions[type] || {};
-      const key = Object.keys(o).find(k => o[k] !== 0);
-      if (key) return { "key": key, "dir": o[key] === -1 ? -1 : 1 };
-      if (type === 'namespace') return printerSortSpec('collection');
-      return null;
-   }
-
    function htmlSortSpec(type) {
       const spec = printerSortSpec(type);
       if (!spec) return null;
@@ -4246,452 +4704,6 @@
          "idxDataSize": 'idxDataSize'
       };
       return { "key": aliases[spec.key] || spec.key, "dir": spec.dir };
-   }
-
-   function printerHasSort(type) {
-      const o = sortOptions[type] || {};
-      return Object.keys(o).some(key => o[key] !== 0);
-   }
-
-   function printerRank(type) {
-      if (type === 'namespace' && printerHasSort('namespace')) return sortBy('namespace');
-      if (type === 'namespace' && printerHasSort('collection')) return sortBy('collection');
-      if (printerHasSort(type)) return sortBy(type);
-      const compactType = (type === 'namespace') ? 'collection' : type;
-      const freeCmp = compareBy(o => reclaimableBytes(o, compactType), -1);
-      const compactCmp = compareBy(o => compactionSortKey(o, compactType), -1);
-      return (a, b) => {
-         const byFree = freeCmp(a, b);
-         return byFree ? byFree : compactCmp(a, b);
-      };
-   }
-
-   function projectIndexes(collection = {}) {
-      const verb = outputVerbosity();
-      let indexes = collection.indexes || [];
-      if (verb === 'compactonly') indexes = indexes.filter(indexIsCompactable);
-      return indexes.filter(index => rowMeetsLimit(index, 'index'));
-   }
-
-   function projectDatabases(databases = []) {
-      let dbs = databases.filter(database => rowMeetsLimit(database, 'db'));
-      if (limitN() > 0) dbs = stableSort(dbs, printerRank('db')).slice(0, limitN());
-      return dbs;
-   }
-
-   function projectCollectionsByDatabase(dbStats = {}) {
-      const verb = outputVerbosity();
-      const rows = [];
-      (dbStats.databases || []).forEach(database => {
-         let collections = database.collections || [];
-         if (verb === 'compactonly') collections = collections.filter(collectionHasCompactable);
-         collections.forEach(collection => rows.push({ database, collection }));
-      });
-      const filtered = rows.filter(row => rowMeetsLimit(row.collection, 'collection'));
-      const ranked = (limitN() > 0)
-         ? stableSort(filtered, (a, b) => printerRank('collection')(a.collection, b.collection)).slice(0, limitN())
-         : filtered;
-      const grouped = [];
-      const seen = new Map();
-      ranked.forEach(({ database, collection }) => {
-         let group = seen.get(database);
-         if (!group) {
-            group = { database, "collections": [] };
-            seen.set(database, group);
-            grouped.push(group);
-         }
-         group.collections.push(collection);
-      });
-      return grouped;
-   }
-
-   function nodeDbPath(node) {
-      if (node && node.stats && node.stats.dbPath) return node.stats.dbPath;
-      return (node && node.dbPath) || '';
-   }
-
-   function nodeShardLabel(node = {}) {
-      if (isConfigSvrNode(node)) return 'config';
-      if (Array.isArray(node.shards) && node.shards.length === 1) return String(node.shards[0]);
-      return '';
-   }
-
-   function nodeIdentityFields(node = {}) {
-      return {
-         "host": String(node.instance || node.hostname || 'unknown'),
-         "role": String(node.role || ''),
-         "proc": String(node.proc || ''),
-         "shard": nodeShardLabel(node),
-         "path": String(nodeDbPath(node) || ''),
-         "connecting": node.connecting === true,
-         "error": node.error || ''
-      };
-   }
-
-   function formatNodeIdentity(node, { indent = '', layout = 'inline' } = {}) {
-      const f = nodeIdentityFields(node);
-      if (layout === 'stack') {
-         /*
-          *  Host on its own line. Role, Type, and dbPath follow, indented
-          *  six spaces. Shard is included when the node has one.
-          *  "* " on the connecting host, two spaces otherwise, so the
-          *  host names line up.
-          */
-         const mark = f.connecting ? '[green]*[/] ' : '  ';
-         const fieldIndent = '      ';
-         const field = (label, value) => `${fieldIndent}[bold][green]${label}:[/] [cyan]${value}[/]`;
-         const lines = [
-            `${indent}${mark}[cyan]${f.host}[/]`,
-            field('Role', f.role),
-            field('Type', f.proc)
-         ];
-         if (f.shard) lines.push(field('Shard', f.shard));
-         lines.push(field('dbPath', f.path));
-         if (f.error) lines.push(`${fieldIndent}[red]${f.error}[/]`);
-         return lines.join('\n');
-      }
-      /*
-       *  Node banner. Comma between fields, no column pad. The
-       *  connecting host keeps the star. An empty field is left out.
-       */
-      const parts = [];
-      if (f.host) parts.push(`[cyan]${f.host}[/]`);
-      const field = (label, value) => {
-         if (value) parts.push(`[bold][green]${label}:[/] [cyan]${value}[/]`);
-      };
-      field('Role', f.role);
-      field('Type', f.proc);
-      field('Shard', f.shard);
-      field('dbPath', f.path);
-      if (f.error) parts.push(`[red]${f.error}[/]`);
-      const star = f.connecting ? '[green]*[/] ' : '';
-      return `${indent}${star}${parts.join(', ')}`;
-   }
-
-   function printNodeBanner(node = {}) {
-      console.log('');
-      printRule('heavy');
-      console.log(`[bold][green]Node:[/] ${formatNodeIdentity(node)}`);
-   }
-
-   function isMongosNode(node = {}) {
-      return node.proc === 'mongos' || node.role === 'mongos';
-   }
-
-   function mongodStatsNodes(topology) {
-      return ((topology && topology.nodes) || []).filter(
-         node => node && node.stats && !isMongosNode(node)
-      );
-   }
-
-   function combinedStorageSize(stats = {}) {
-      return (+stats.storageSize || 0) + (+stats.totalIndexSize || 0);
-   }
-
-   function combinedFreeStorageSize(stats = {}) {
-      if (!freeStorageKnown(stats.freeStorageSize)
-         || !freeStorageKnown(stats.totalIndexBytesReusable)) return null;
-      return +stats.freeStorageSize + +stats.totalIndexBytesReusable;
-   }
-
-   function filesystemVolumeKey(node = {}) {
-      /*
-       *  Unique volume: host + db.stats() fsTotalSize. Dedicated storage per
-       *  host stays one key each. Co-located members on one disk collapse.
-       *  Strip :port — hostname may be hostInfo (bare) or serverStatus.host /
-       *  hello.me (host:port). Omit used bytes — sequential gathers drift.
-       */
-      const stats = node.stats || {};
-      const used = jsonNumber(stats.fsUsedSize);
-      const total = jsonNumber(stats.fsTotalSize);
-      if (used == null || total == null || !(total > 0)) return null;
-      const host = String(
-         hostNameFromHostPort(node.hostname)
-         || hostNameFromHostPort(node.instance)
-         || ''
-      ).trim().toLowerCase();
-      if (!host || host === 'unknown') return `instance:${node.instance}\0${total}`;
-      return `${host}\0${total}`;
-   }
-
-   function replicaGroupKey(node = {}, topology = {}) {
-      /*
-       *  One key per replica set. A shard id (or config) groups that set.
-       *  A plain replica set has no shard id; every member shares setName.
-       */
-      const shards = Array.isArray(node.shards)
-         ? node.shards.filter(id => id != null && String(id) !== '')
-         : [];
-      if (shards.length === 1) return `shard:${shards[0]}`;
-      if (node.configsvr) return 'shard:config';
-      const setName = topology.cluster && topology.cluster.setName;
-      return setName ? `set:${setName}` : 'set:replSet';
-   }
-
-   function roundedMean(values) {
-      const nums = values.filter(n => Number.isFinite(n));
-      if (!nums.length) return 0;
-      const sum = nums.reduce((a, b) => a + b, 0);
-      return Math.round(sum / nums.length);
-   }
-
-   function clusterObjectCount(nodes, topology) {
-      /*
-       *  Members of one replica set hold the same documents. Average those
-       *  counts and round. A sharded cluster sums the shard averages. CSRS
-       *  is its own set, added once.
-       */
-      const groups = new Map();
-      nodes.forEach(node => {
-         const key = replicaGroupKey(node, topology);
-         if (!groups.has(key)) groups.set(key, []);
-         const n = Number(node.stats && node.stats.objects);
-         if (Number.isFinite(n)) groups.get(key).push(n);
-      });
-      let total = 0;
-      groups.forEach(counts => { total += roundedMean(counts); });
-      return total;
-   }
-
-   function clusterConsumptionStats(topology) {
-      /*
-       *  Sum mongod dbPaths (shard replica copies, CSRS members). Skip mongos
-       *  so the router cluster-data aggregate is not added on top.
-       *  Filesystem used/capacity is unique host+fsTotalSize (shared disk
-       *  counted once). Size on disk still sums every dbPath.
-       *  Object count averages each replica set, then sums the sets.
-       */
-      const nodes = mongodStatsNodes(topology);
-      if (nodes.length < 2) return null;
-      const acc = {
-         "dataSize": 0,
-         "storageSize": 0,
-         "objects": 0,
-         "ncollections": 0,
-         "nviews": 0,
-         "namespaces": 0,
-         "nindexes": 0,
-         "totalIndexSize": 0,
-         "freeStorageSize": 0,
-         "totalIndexBytesReusable": 0,
-         "fsUsedSize": 0,
-         "fsTotalSize": 0,
-         "fsVolumeCount": 0,
-         "freeStorageComplete": true,
-         "totalIndexBytesReusableComplete": true,
-         "catalogCoverageComplete": true
-      };
-      let freeKnown = true, idxFreeKnown = true, fsKnown = true;
-      const seenVol = new Set();
-      nodes.forEach(node => {
-         const stats = node.stats;
-         acc.dataSize += +stats.dataSize || 0;
-         acc.storageSize += +stats.storageSize || 0;
-         acc.ncollections += countTotal(stats.ncollections);
-         acc.nviews += countTotal(stats.nviews);
-         acc.namespaces += countTotal(stats.namespaces);
-         acc.nindexes += countTotal(stats.nindexes);
-         acc.totalIndexSize += +stats.totalIndexSize || 0;
-         if (!freeStorageKnown(stats.freeStorageSize)) freeKnown = false;
-         else acc.freeStorageSize += +stats.freeStorageSize;
-         if (!freeStorageKnown(stats.totalIndexBytesReusable)) idxFreeKnown = false;
-         else acc.totalIndexBytesReusable += +stats.totalIndexBytesReusable;
-         if (stats.freeStorageComplete === false) acc.freeStorageComplete = false;
-         if (stats.totalIndexBytesReusableComplete === false) {
-            acc.totalIndexBytesReusableComplete = false;
-         }
-         if (stats.catalogCoverageComplete === false) acc.catalogCoverageComplete = false;
-         const key = filesystemVolumeKey(node);
-         if (key == null) fsKnown = false;
-         else if (!seenVol.has(key)) {
-            seenVol.add(key);
-            acc.fsUsedSize += jsonNumber(stats.fsUsedSize);
-            acc.fsTotalSize += jsonNumber(stats.fsTotalSize);
-         }
-      });
-      acc.objects = clusterObjectCount(nodes, topology);
-      acc.fsVolumeCount = seenVol.size;
-      if (!freeKnown) {
-         acc.freeStorageSize = null;
-         acc.freeStorageComplete = false;
-      }
-      if (!idxFreeKnown) {
-         acc.totalIndexBytesReusable = null;
-         acc.totalIndexBytesReusableComplete = false;
-      }
-      if (!fsKnown) {
-         acc.fsUsedSize = null;
-         acc.fsTotalSize = null;
-         acc.fsVolumeCount = 0;
-      }
-      acc.freeStorageSizeSource = freeKnown ? 'dbStats' : 'unknown';
-      acc.totalIndexBytesReusableSource = idxFreeKnown ? 'dbStats' : 'unknown';
-      return acc;
-   }
-
-   function printTotalConsumption(stats = {}, label = 'Total', compaction, { header = false } = {}) {
-      const storageSize = combinedStorageSize(stats);
-      const freeStorageSize = combinedFreeStorageSize(stats);
-      const incomplete = stats.freeStorageComplete === false
-         || stats.totalIndexBytesReusableComplete === false;
-      console.log(`[bold][green]${label}:[/]`);
-      if (header) printColumnHeader();
-      printStatsLine(metricsCols({
-         storageSize,
-         freeStorageSize,
-         "objects": stats.objects,
-         "compaction": compaction == null ? consumptionAdvice(stats) : compaction,
-         "mode": 'totalRow',
-         "lowerBound": incomplete
-      }));
-   }
-
-   function printFilesystemLine(stats = {}, label = 'Filesystem volume') {
-      const used = jsonNumber(stats.fsUsedSize);
-      const total = jsonNumber(stats.fsTotalSize);
-      if (used == null || total == null || !(total > 0)) return false;
-      const free = total - used;
-      const pct = formatPct(used, total).trim();
-      console.log(`[bold][green]${label}:[/]`);
-      console.log(`   [cyan]${formatUnit(used)}[/] used / [cyan]${formatUnit(total)}[/] capacity (${pct} used)`);
-      console.log(`   [cyan]${formatUnit(free)}[/] free`);
-      return true;
-   }
-
-   function clusterStorageScopeNote() {
-      /*
-       *  Footer copy for the cluster consumption rollup (tabular + HTML).
-       *  Size on disk / totalSize is WiredTiger collection+index files.
-       */
-      return 'These totals are WiredTiger collection and index storage. Logs, binaries, journals, and FTDC add further disk use.';
-   }
-
-   function printClusterConsumption(topology) {
-      const stats = clusterConsumptionStats(topology);
-      if (!stats) return false;
-      const n = mongodStatsNodes(topology).length;
-      console.log('');
-      printTotalConsumption(stats, `Cluster consumption (total, ${n} dbPaths)`, clusterConsumptionAdvice(topology), { "header": true });
-      printFoot('NOTE', clusterStorageScopeNote());
-      const vols = stats.fsVolumeCount;
-      const fsLabel = (vols > 0 && vols !== n)
-         ? `Filesystem volumes (${vols} unique)`
-         : 'Filesystem volumes';
-      printFilesystemLine(stats, fsLabel);
-      return true;
-   }
-
-   function printTopologyMembers(topology) {
-      const nodes = (topology && Array.isArray(topology.nodes)) ? topology.nodes : [];
-      if (!nodes.length) return false;
-      const cluster = topology.cluster || {};
-      const kind = cluster.kind || '';
-      const setName = cluster.setName;
-      if (kind === 'replSet') {
-         const name = setName || 'replSet';
-         console.log(`[bold][green]Replica set:[/] [cyan]${name}[/]  [bold][green]Members:[/] [cyan]${nodes.length}[/]  [bold][green]Version:[/] [cyan]${mongodVersionLabel()}[/]`);
-      } else if (kind === 'sharded') {
-         const shardIds = Array.isArray(cluster.shardIds) ? cluster.shardIds : [];
-         const shardsBit = shardIds.length ? `   [bold][green]Shards:[/] ${JSON.stringify(shardIds)}` : '';
-         const configBit = cluster.configSetName
-            ? `   [bold][green]Config:[/] [cyan]${cluster.configSetName}[/]`
-            : '';
-         console.log(`[bold][green]Sharded cluster[/]   [bold][green]Nodes:[/] [cyan]${nodes.length}[/]   [bold][green]Version:[/] [cyan]${mongodVersionLabel()}[/]${shardsBit}${configBit}`);
-      } else if (kind) {
-         console.log(`[bold][green]Topology:[/] [cyan]${kind}[/]   [bold][green]Nodes:[/] [cyan]${nodes.length}[/]   [bold][green]Version:[/] [cyan]${mongodVersionLabel()}[/]`);
-      } else {
-         console.log(`[bold][green]Nodes:[/] [cyan]${nodes.length}[/]   [bold][green]Version:[/] [cyan]${mongodVersionLabel()}[/]`);
-      }
-      const repl = kind === 'replSet';
-      nodes.forEach(node => {
-         console.log(formatNodeIdentity(node, {
-            "layout": 'stack',
-            "indent": repl ? ' ' : '  '
-         }));
-      });
-      return true;
-   }
-
-   function printDbPath(dbStats = {}, { hostLine = true, summarizeIndexes = false } = {}) {
-      const {
-         dbPath, shards = [], proc, hostname, compression, dataSize, storageSize, freeStorageSize, objects, namespaces, nindexes, totalIndexSize, totalIndexBytesReusable,
-         freeStorageComplete, totalIndexBytesReusableComplete
-      } = dbStats;
-      const advice = dbPathAdvice(dbStats, { summarizeIndexes });
-      console.log('');
-      printRule('heavy');
-      console.log('[bold][green]dbPath totals[/]');
-      printColumnHeader();
-      printRule('light');
-      printRollupRows({
-         shards, dataSize, compression, storageSize, freeStorageSize, objects,
-         namespaces, nindexes, totalIndexSize, totalIndexBytesReusable,
-         "nsLabel": 'All namespaces',
-         "idxLabel": 'All indexes',
-         "nsAction": advice.nsAction,
-         "idxAction": advice.idxAction,
-         "freeIncomplete": freeStorageComplete === false,
-         "idxIncomplete": totalIndexBytesReusableComplete === false
-      });
-      printTotalConsumption(dbStats);
-      printRule('heavy');
-      printFilesystemLine(dbStats);
-      const topology = dbStats.topology;
-      const nodeCount = (topology && Array.isArray(topology.nodes)) ? topology.nodes.length : 0;
-      if (hostLine) {
-         if (nodeCount > 1) {
-            printTopologyMembers(topology);
-            printClusterConsumption(topology);
-         } else {
-            console.log(`[bold][green]Hostname:[/] [cyan]${hostname}[/]   [bold][green]Type:[/] [cyan]${proc}[/]   [bold][green]Version:[/] [cyan]${mongodVersionLabel()}[/]   [bold][green]dbPath:[/] [cyan]${dbPath}[/]`);
-            if (shards.length > 0) {
-               console.log(`[bold][green]Shards:[/] ${JSON.stringify(shards)}`);
-            }
-         }
-      }
-      printFreeStorageFootnote(dbStats);
-      if (dbStats.catalogFallback === true) {
-         printFoot('NOTE', 'Catalog listing used listCollections; $listCatalog/$listClusterCatalog was unavailable or unauthorized.');
-      }
-      if (hostLine) printDirectShardNotes(dbStats);
-      printRule('heavy');
-      console.log('');
-      return;
-   }
-
-   function printGatherProfile(profile = {}) {
-      /*
-       *  Tabular/nsTable footer for output.profile. JSON/html carry the same
-       *  object on the contract.
-       */
-      if (!profile || !Array.isArray(profile.phases)) return;
-      const elapsed = Number.isFinite(+profile.elapsedMs) ? (+profile.elapsedMs / 1000).toFixed(1) : '--';
-      const pre = Number.isFinite(+profile.preGatherMs) ? (+profile.preGatherMs / 1000).toFixed(1) : '--';
-      const since = Number.isFinite(+profile.sinceScriptMs) ? (+profile.sinceScriptMs / 1000).toFixed(1) : '--';
-      console.log(`[cyan]PROFILE[/]  elapsed ${elapsed}s  preGather ${pre}s  sinceScript ${since}s  concurrency ${profile.concurrency}  catalog ${profile.catalogBuilder || '?'}  fallback=${profile.catalogFallback === true}`);
-      profile.phases.forEach(p => {
-         const bits = [`${p.ms}ms`];
-         if (p.node && p.node !== 'connecting') bits.push(p.node);
-         if (p.kind) bits.push(p.kind);
-         if (p.builder) bits.push(p.builder);
-         if (p.fallback === true) bits.push('fallback');
-         if (Number.isFinite(+p.n)) bits.push(`n=${p.n}`);
-         if (Number.isFinite(+p.count)) bits.push(`n=${p.count}`);
-         if (Number.isFinite(+p.concurrency)) bits.push(`run=${p.concurrency}`);
-         if (Number.isFinite(+p.entries)) bits.push(`entries=${p.entries}`);
-         console.log(`  ${String(p.name).padEnd(18)} ${bits.join('  ')}`);
-      });
-      const printDist = (label, dist, idKey) => {
-         if (!dist || !dist.n) return;
-         console.log(`  ${label.padEnd(18)} n=${dist.n}  min=${dist.minMs}  p50=${dist.p50Ms}  p95=${dist.p95Ms}  max=${dist.maxMs}  sum=${dist.sumMs}  overlap=${dist.overlap}x`);
-         (dist.slowest || []).slice(0, 8).forEach(s => {
-            const ident = s[idKey] || '';
-            console.log(`    ${String(s.ms).padStart(6)}ms  ${ident}${s.node && s.node !== 'connecting' ? '  ' + s.node : ''}`);
-         });
-      };
-      printDist('dbStats dist', profile.dbStats, 'db');
-      printDist('collStats dist', profile.collStats, 'ns');
-      console.log('');
    }
 
    const __dbstatsContract = await main();
