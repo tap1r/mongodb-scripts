@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 /*
  *  Name: "mdblib.js"
- *  Version: "2.12.1"
+ *  Version: "2.12.2"
  *  Description: mongosh shell helper library
  *  Disclaimer: https://raw.githubusercontent.com/tap1r/mongodb-scripts/master/DISCLAIMER.md
  *  Authors: ["tap1r <luke.prochazka@gmail.com>"]
@@ -12,6 +12,9 @@
  *  This file is mongosh-only. TopologySnapshot.fromSession() lists cluster
  *  identity; materializeNodes({ depth }) gathers remotes via child Mongo()
  *  (no load of discovery.js). resolveOptions overlays JSONC then --eval.
+ *  2.12.2: DbPathStats.openCollStats accepts a database as soon as its
+ *  names exist. offer() adds that database. drain() waits until the
+ *  queue is closed. materialize() offers every database, then drains.
  *  2.12.1: materializeNodes takes poolSize. That is the shared in-flight
  *  cap and each child's maxPoolSize. Omitted, the child pool stays 2 and
  *  there is no gate. A waiter inherits the slot from the caller that woke
@@ -69,7 +72,7 @@
 if (typeof __lib === 'undefined') (
    __lib = {
       "name": "mdblib.js",
-      "version": "2.12.1"
+      "version": "2.12.2"
    });
 
 /*  Notes:
@@ -1900,6 +1903,99 @@ class DbPathStats extends StorageMetrics {
    get proc() { return this.host && this.host.proc; }
    get dbPath() { return this.host && this.host.dbPath; }
    get shards() { return (this.host && this.host.shards) || []; }
+   openCollStats({ concurrency, onProgress, onDatabase, handle, gate } = {}) {
+      /*
+       *  $collStats pool that accepts a database as soon as its names exist.
+       *  offer() adds that database. drain() waits until the queue is closed
+       *  and every fetch has settled. Views stay nameOnly. handle is the
+       *  Database for $collStats. Omitted, the shell client. The gate is the
+       *  shared driver cap. The local pool is how many fetches this dbPath
+       *  keeps queued behind that gate.
+       */
+      const pool = (Number.isFinite(+concurrency) && +concurrency > 0)
+         ? Math.floor(+concurrency)
+         : 8;
+      const owningShardCache = new Map();
+      const queue = [];
+      let active = 0;
+      let done = 0;
+      let total = 0;
+      let closed = false;
+      let failure = null;
+      const idle = [];
+      const emit = (database) => {
+         if (typeof onProgress !== 'function') return;
+         onProgress({
+            "database": database || null,
+            "done": done,
+            "inFlight": active,
+            "queued": queue.length,
+            "total": total
+         });
+      };
+      const wake = () => {
+         if (!closed || active !== 0 || queue.length !== 0) return;
+         const waiters = idle.splice(0, idle.length);
+         for (const resolve of waiters) resolve();
+      };
+      const pump = () => {
+         while (active < pool && queue.length) {
+            const item = queue.shift();
+            active++;
+            emit(item.state.database);
+            runOne(item);
+         }
+         wake();
+      };
+      const runOne = async (item) => {
+         try {
+            await Promise.resolve();
+            const fetch = () => item.coll.fetchStats(item.state.database.name, owningShardCache, handle);
+            await (typeof gate === 'function' ? gate(fetch) : fetch());
+         } catch (e) {
+            failure = failure || e;
+         } finally {
+            active--;
+            done++;
+            item.state.remaining--;
+            if (item.state.remaining === 0 && typeof onDatabase === 'function') {
+               onDatabase(item.state.database);
+            }
+            emit(item.state.database);
+            await Promise.resolve();
+            pump();
+         }
+      };
+      let drained = null;
+      return {
+         offer(database) {
+            if (closed) return;
+            const targets = database.catalogTargets();
+            if (!targets.length) {
+               if (typeof onDatabase === 'function') onDatabase(database);
+               return;
+            }
+            const state = { database, "remaining": targets.length };
+            total += targets.length;
+            for (const coll of targets) queue.push({ state, coll });
+            emit(database);
+            pump();
+         },
+         drain() {
+            if (!drained) {
+               closed = true;
+               pump();
+               drained = (async () => {
+                  if (active !== 0 || queue.length !== 0) {
+                     await new Promise(resolve => { idle.push(resolve); });
+                  }
+                  if (failure) throw failure;
+               })();
+            }
+            return drained;
+         }
+      };
+   }
    async materialize({ concurrency, onProgress, onDatabase, handle, gate } = {}) {
       /*
        *  Global $collStats in-flight cap. onDatabase runs when each DB's
@@ -1907,36 +2003,9 @@ class DbPathStats extends StorageMetrics {
        *  nameOnly. $stats is the caller's (applyDbStats / fetchDbStats).
        *  handle is the Database for $collStats. Omitted, the shell client.
        */
-      const pool = (Number.isFinite(+concurrency) && +concurrency > 0)
-         ? Math.floor(+concurrency)
-         : 8;
-      const owningShardCache = new Map();
-      const work = [];
-      for (const database of (this.databases || [])) {
-         const targets = database.catalogTargets();
-         if (!targets.length) {
-            if (typeof onDatabase === 'function') onDatabase(database);
-            continue;
-         }
-         const state = { database, remaining: targets.length };
-         for (const coll of targets) work.push({ state, coll });
-      }
-      if (!work.length) return this;
-      let hudDb = work[0].state.database;
-      await mapPool(work, pool, async ({ state, coll }) => {
-         hudDb = state.database;
-         try {
-            const fetch = () => coll.fetchStats(state.database.name, owningShardCache, handle);
-            await (typeof gate === 'function' ? gate(fetch) : fetch());
-         } finally {
-            state.remaining--;
-            if (state.remaining === 0 && typeof onDatabase === 'function') {
-               onDatabase(state.database);
-            }
-         }
-      }, (typeof onProgress === 'function')
-         ? (p => onProgress({ "database": hudDb, ...p }))
-         : undefined);
+      const run = this.openCollStats({ concurrency, onProgress, onDatabase, handle, gate });
+      for (const database of (this.databases || [])) run.offer(database);
+      await run.drain();
       return this;
    }
 }

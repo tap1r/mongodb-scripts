@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 /*
  *  Name: "dbstats.js"
- *  Version: "2.0.1"
+ *  Version: "2.0.2"
  *  Description: "DB storage stats uber script"
  *  Disclaimer: "https://raw.githubusercontent.com/tap1r/mongodb-scripts/master/DISCLAIMER.md"
  *  Authors: ["tap1r <luke.prochazka@gmail.com>"]
@@ -153,7 +153,7 @@
  */
 
 (() => {
-   const __script = { "name": "dbstats.js", "version": "2.0.1" };
+   const __script = { "name": "dbstats.js", "version": "2.0.2" };
    __dbstatsScriptStarted = Date.now();
    if (typeof __lib === 'undefined') {
       /*
@@ -560,7 +560,10 @@
 
    async function getStats() {
       /*
-       *  Connecting-session gather, then optional per-node fan-out.
+       *  Connecting gather and, after the shard-local role grants, the
+       *  member gathers. The shell client keeps the free helpers. Each
+       *  child is mdblib.for and does not assign db, so the two gathers
+       *  run together. The revoke stays after the member walks.
        */
       const profile = createGatherProfile(outputOptions.profile === true);
       const topology = TopologySnapshot.fromSession();
@@ -596,26 +599,27 @@
          };
       }
 
+      const connectingP = gatherDbPath({
+         "host": topology.connecting || HostNode.discover(),
+         hud,
+         "depth": 'expanded',
+         profile
+      });
+      connectingP.catch(() => {});
+      let roleWarnings = [];
       try {
-         const dbPath = await gatherDbPath({
-            "host": topology.connecting || HostNode.discover(),
-            hud,
-            "depth": 'expanded',
-            profile
-         });
-         dbPath.topology = topology;
-         topology.aggregate = dbPath;
-         if (topology.connecting) topology.connecting.stats = dbPath;
-
          if (topologyOptions.discover !== false) {
-            // Member gathers run together. Each child is mdblib.for. Shell
-            // commands still return on the current turn.
             // MongoDB 8+ user-database dbStats on a shard needs the
             // shard-local directShardOperations role (mongos grant is not enough).
+            // Grants stay in front of the member walks. The connecting
+            // gather is already running on the shell client.
+            profile.start('roleGrant');
             const shardRole = await acquireDirectShardRoleLeases(topology);
-            if (shardRole.warnings.length) {
-               dbPath.gatherWarnings = (dbPath.gatherWarnings || []).concat(shardRole.warnings);
-            }
+            profile.end('roleGrant', {
+               "leases": Array.isArray(shardRole.leases) ? shardRole.leases.length : 0
+            });
+            roleWarnings = (shardRole.warnings || []).slice();
+            profile.start('remoteGather');
             try {
                await topology.materializeNodes({
                   "depth": topologyDepth(),
@@ -640,14 +644,19 @@
                });
             } finally {
                const released = await releaseDirectShardRoleLeases(shardRole.leases);
-               if (released.length) {
-                  dbPath.gatherWarnings = (dbPath.gatherWarnings || []).concat(released);
-               }
+               if (released.length) roleWarnings = roleWarnings.concat(released);
+               profile.end('remoteGather', {
+                  "nodes": Array.isArray(topology.nodes) ? topology.nodes.length : 0,
+                  "kind": (topology.cluster && topology.cluster.kind) || null
+               });
             }
-            profile.phase('remoteGather', {
-               "nodes": Array.isArray(topology.nodes) ? topology.nodes.length : 0,
-               "kind": (topology.cluster && topology.cluster.kind) || null
-            });
+         }
+         const dbPath = await connectingP;
+         dbPath.topology = topology;
+         topology.aggregate = dbPath;
+         if (topology.connecting) topology.connecting.stats = dbPath;
+         if (roleWarnings.length) {
+            dbPath.gatherWarnings = (dbPath.gatherWarnings || []).concat(roleWarnings);
          }
          dbPath.profile = profile.finalize({
             "concurrency": statsConcurrency(),
@@ -656,6 +665,7 @@
          });
          return dbPath;
       } finally {
+         await connectingP.catch(() => {});
          if (profile.enabled) CollectionStats.prototype.fetchStats = origFetch;
          hud.clear();
       }
@@ -742,6 +752,7 @@
 
       paint(`${prefix}[cyan]dbStats+catalog[/]`, { "force": true });
       touch();
+      const shardPrep = startShardKeyReads(session, limit);
       spanStart('dbStats');
       spanStart('catalogSnapshot');
       // Expanded: overlap $stats with $listCatalog try. Mongos consumes the
@@ -769,34 +780,14 @@
       touch();
       rollupDbPath(dbPath, dbPath.databases);
 
-      await mapPool(dbPath.databases, concurrency, async (database, i) => {
-         paint(
-            `${prefix}[cyan]catalog[/]  ${i + 1}/${dbTotal}  ${database.name}`,
-            { "force": i === 0 || i + 1 === dbTotal }
-         );
-         await listDatabaseCatalog(database, collFilter, acceptCollName, catalogSnapshot, session, gate);
-      });
-      const usedStage = dbPath.databases.some(
-         d => d.catalogSource === 'listCatalog' || d.catalogSource === 'listClusterCatalog'
-      );
-      dbPath.catalogBuilder = usedStage ? catalogSnapshot.builder : 'legacy';
-      dbPath.catalogFallback = catalogSnapshot.fallback === true
-         || (catalogSnapshot.builder !== 'legacy' && !usedStage);
-      if (catalogSnapshot.fallbackError) dbPath.catalogFallbackError = catalogSnapshot.fallbackError;
-      mark('catalogPerDb', {
-         "builder": dbPath.catalogBuilder,
-         "fallback": dbPath.catalogFallback === true
-      });
-
-      const collTotal = dbPath.databases.reduce((n, d) => n + (d.collections || []).length, 0);
       const collStarted = Date.now();
-
-      await dbPath.materialize({
+      spanStart('collStats');
+      const collRun = dbPath.openCollStats({
          concurrency,
          "handle": bound || undefined,
          gate,
          "onProgress": ({ database, done, inFlight, queued, total }) => {
-            const n = Number.isFinite(+total) ? +total : collTotal;
+            const n = Number.isFinite(+total) ? +total : 0;
             const elapsed = (Date.now() - collStarted) / 1000;
             const frac = n ? done / n : 1;
             const eta = (done > 0 && done < n)
@@ -817,16 +808,42 @@
             rollupDatabase(database);
          }
       });
+      try {
+         await mapPool(dbPath.databases, concurrency, async (database, i) => {
+            paint(
+               `${prefix}[cyan]catalog[/]  ${i + 1}/${dbTotal}  ${database.name}`,
+               { "force": i === 0 || i + 1 === dbTotal }
+            );
+            await listDatabaseCatalog(database, collFilter, acceptCollName, catalogSnapshot, session, gate);
+            collRun.offer(database);
+         });
+      } catch (e) {
+         await collRun.drain().catch(() => {});
+         throw e;
+      }
+      const usedStage = dbPath.databases.some(
+         d => d.catalogSource === 'listCatalog' || d.catalogSource === 'listClusterCatalog'
+      );
+      dbPath.catalogBuilder = usedStage ? catalogSnapshot.builder : 'legacy';
+      dbPath.catalogFallback = catalogSnapshot.fallback === true
+         || (catalogSnapshot.builder !== 'legacy' && !usedStage);
+      if (catalogSnapshot.fallbackError) dbPath.catalogFallbackError = catalogSnapshot.fallbackError;
+      mark('catalogPerDb', {
+         "builder": dbPath.catalogBuilder,
+         "fallback": dbPath.catalogFallback === true
+      });
+      await collRun.drain();
+      const collTotal = dbPath.databases.reduce((n, d) => n + (d.collections || []).length, 0);
 
       paint(
          `${prefix}[cyan]collStats[/] ${bar(1)} ${collTotal}/${collTotal} 100%`,
          { "force": true }
       );
-      mark('collStats', { "n": collTotal, concurrency });
+      spanEnd('collStats', { "n": collTotal, concurrency });
 
       // Index rows exist. Summary returns before this. The flag is identity;
       // formatCompaction still requires the 50% index helper.
-      await annotateShardKeyIndexes(dbPath, session);
+      await annotateShardKeyIndexes(dbPath, session, shardPrep);
 
       dbPath.databases = stableSort(dbPath.databases, sortBy('db'));
       rollupDbPath(dbPath, dbPath.databases);
@@ -1235,13 +1252,12 @@
       return keys;
    }
 
-   async function readShardKeyIndexSpecs(namespaces, session) {
+   async function readShardKeyCatalog(session) {
       /*
-       *  One $listCatalog for the namespaces that have a shard key. A stored
-       *  namespace is not read again, including an empty index list on a
-       *  clustered collection. 8.0 hides some system namespaces; those fall
-       *  through to getIndexes. getIndexes has no multikey flag, so those
-       *  entries are not multikey and a second prefix stays rebuild.
+       *  One $listCatalog of index specs. The caller keeps the rows it
+       *  needs. 8.0 hides some system namespaces; those fall through to
+       *  getIndexes. getIndexes has no multikey flag, so those entries are
+       *  not multikey and a second prefix stays rebuild.
        */
       const target = sessionDb(session);
       const byNs = new Map();
@@ -1265,17 +1281,25 @@
          );
          for (const doc of docs) {
             const row = catalogShardKeyIndexRow(doc);
-            if (!row || !namespaces.has(row.ns) || byNs.has(row.ns)) continue;
+            if (!row || byNs.has(row.ns)) continue;
             byNs.set(row.ns, row);
          }
       } catch (_) { /* getIndexes covers a denied or mongos stage */ }
+      return byNs;
+   }
 
+   async function fillMissingShardKeyIndexes(byNs, namespaces, session) {
+      /*
+       *  Shell getIndexes for namespaces the catalog scan did not return.
+       *  A stored namespace is not read again, including an empty index list
+       *  on a clustered collection.
+       */
+      const target = sessionDb(session);
       const missing = [];
       for (const ns of namespaces) {
          if (!byNs.has(ns)) missing.push(ns);
       }
       if (!missing.length) return byNs;
-
       await mapPool(missing, statsConcurrency(session), async (ns) => {
          const dot = ns.indexOf('.');
          if (dot < 1) return;
@@ -1303,19 +1327,41 @@
       return byNs;
    }
 
-   async function annotateShardKeyIndexes(dbPath, session) {
+   function startShardKeyReads(session, limit) {
+      /*
+       *  FCV 6.0+ only. The config finds and the index $listCatalog start
+       *  now and share the driver gate. getIndexes stays after the pools.
+       *  A remote session reads that member. limit runs the call inside the
+       *  gate when this gather has one.
+       */
+      const run = (typeof limit === 'function') ? limit : (fn => fn());
+      const fcvAt = (session && typeof session.fCV === 'function')
+         ? (ver) => session.fCV(ver)
+         : (ver) => (typeof fCV === 'function' && fCV(ver));
+      if (!fcvAt(6)) return null;
+      const patternsP = run(() => readShardKeyPatterns(session));
+      const catalogP = patternsP.then(keys => {
+         if (!keys || !keys.size) return new Map();
+         return run(() => readShardKeyCatalog(session));
+      });
+      catalogP.catch(() => {});
+      return { "at": versionAt(session), patternsP, catalogP };
+   }
+
+   async function annotateShardKeyIndexes(dbPath, session, prep) {
       /*
        *  FCV 6.0+ only. Pre-6.0 keeps rebuild. Exact namespace match.
        *  A timeseries view versus system.buckets is a miss.
        *  A remote session reads that member's fCV and config.
+       *  prep is the early read from startShardKeyReads. Omitted, the reads
+       *  start here.
        */
-      const fcvAt = (session && typeof session.fCV === 'function')
-         ? (ver) => session.fCV(ver)
-         : (ver) => (typeof fCV === 'function' && fCV(ver));
-      if (!fcvAt(6)) return;
-      const at = versionAt(session);
-      const shardKeys = await readShardKeyPatterns(session);
-      if (!shardKeys.size) return;
+      const ready = (prep === undefined) ? startShardKeyReads(session) : prep;
+      if (!ready) return;
+      const at = ready.at;
+      const shardKeys = await ready.patternsP;
+      const specs = await ready.catalogP;
+      if (!shardKeys || !shardKeys.size) return;
 
       const wanted = new Set();
       for (const database of dbPath.databases || []) {
@@ -1328,7 +1374,7 @@
       }
       if (!wanted.size) return;
 
-      const specs = await readShardKeyIndexSpecs(wanted, session);
+      await fillMissingShardKeyIndexes(specs, wanted, session);
       for (const database of dbPath.databases || []) {
          for (const collection of database.collections || []) {
             const ns = `${database.name}.${catalogName(collection)}`;
@@ -2130,7 +2176,7 @@
       const payload = {
          "ok": 1,
          "name": 'dbstats.js',
-         "version": '2.0.1',
+         "version": '2.0.2',
          "generatedAt": new Date(),
          "hostname": dbStats.hostname || null,
          "proc": dbStats.proc || null,
@@ -3952,8 +3998,11 @@
    async function withDirectShardSession(instance, parent, fn) {
       /*
        *  Shard-local grant and revoke on the child Database.
-       *  Does not assign the global db.
+       *  Does not assign the global db. The yield lets sibling grants start
+       *  before this connect. new Mongo() still returns on this turn, so the
+       *  connects themselves stay in series. The driver commands overlap.
        */
+      await Promise.resolve();
       let mongo;
       try {
          mongo = openChildMongo(childMongoUri(instance, { parent }));
@@ -3970,19 +4019,27 @@
        *  MongoDB 8+ blocks user-database dbStats on a direct shard
        *  connection unless the shard-local user has directShardOperations.
        *  Cluster-wide grantRolesToUser on mongos does not update that user.
+       *  connectionStatus, hello, and the grant are driver commands so the
+       *  members stay in flight together. hello stays a plain probe.
        */
       try {
-         return await withDirectShardSession(instance, parent, (session) => {
-            const cs = session.db.adminCommand({ "connectionStatus": 1 }) || {};
+         return await withDirectShardSession(instance, parent, async (session) => {
+            const admin = session.db.getSiblingDB('admin');
+            const cs = await awaitPlain(driverCommand(admin, { "connectionStatus": 1 })) || {};
             const roles = (cs.authInfo && cs.authInfo.authenticatedUserRoles) || [];
             if (hasDirectShardOperationsRole(roles)) return 'already';
-            const helloDoc = session.hello() || {};
+            let helloDoc = {};
+            try {
+               helloDoc = await awaitPlain(driverCommand(admin, { "hello": 1 })) || {};
+            } catch (_) {
+               helloDoc = {};
+            }
             if (!helloDoc.isWritablePrimary) return 'not_primary';
-            const res = session.db.getSiblingDB(user.db).runCommand({
+            const res = await awaitPlain(driverCommand(session.db.getSiblingDB(user.db), {
                "grantRolesToUser": user.user,
                "roles": [{ "role": 'directShardOperations', "db": 'admin' }],
                "writeConcern": { "w": 'majority', "wtimeout": 10000 }
-            });
+            }));
             return (res && res.ok) ? 'granted' : 'failed';
          });
       } catch (e) {
@@ -3994,12 +4051,12 @@
 
    async function tryDirectShardRoleRevoke(instance, user, parent) {
       try {
-         return await withDirectShardSession(instance, parent, (session) => {
-            const res = session.db.getSiblingDB(user.db).runCommand({
+         return await withDirectShardSession(instance, parent, async (session) => {
+            const res = await awaitPlain(driverCommand(session.db.getSiblingDB(user.db), {
                "revokeRolesFromUser": user.user,
                "roles": [{ "role": 'directShardOperations', "db": 'admin' }],
                "writeConcern": { "w": 'majority', "wtimeout": 10000 }
-            });
+            }));
             return !!(res && res.ok);
          });
       } catch (_) {
@@ -4022,17 +4079,20 @@
       const remotes = (topology.nodes || []).filter(
          node => node && node.connecting !== true && node.proc !== 'mongos' && node.instance
       );
+      const results = await Promise.all(remotes.map(async (node) => ({
+         "instance": node.instance,
+         "status": await tryDirectShardRoleGrant(node.instance, user, parent)
+      })));
       let granted = 0;
       let failed = 0;
-      for (const node of remotes) {
-         const status = await tryDirectShardRoleGrant(node.instance, user, parent);
-         if (status === 'already') continue;
-         if (status === 'granted') {
-            out.leases.push({ "instance": node.instance, user, parent });
+      for (const row of results) {
+         if (row.status === 'already') continue;
+         if (row.status === 'granted') {
+            out.leases.push({ "instance": row.instance, user, parent });
             granted++;
             continue;
          }
-         if (status === 'not_primary') continue;
+         if (row.status === 'not_primary') continue;
          failed++;
       }
       if (granted) {
@@ -4050,18 +4110,16 @@
    }
 
    async function releaseDirectShardRoleLeases(leases = []) {
-      const warnings = [];
-      for (const lease of leases) {
-         if (!lease || !lease.instance || !lease.user) continue;
+      const rows = await Promise.all((leases || []).map(async (lease) => {
+         if (!lease || !lease.instance || !lease.user) return null;
          const ok = await tryDirectShardRoleRevoke(lease.instance, lease.user, lease.parent);
-         if (!ok) {
-            warnings.push({
-               "code": 'directShardOperationsRevokeFailed',
-               "message": `Failed to revoke the directShardOperations role on ${lease.instance} after the walk. Revoke it on that shard-local user.`
-            });
-         }
-      }
-      return warnings;
+         if (ok) return null;
+         return {
+            "code": 'directShardOperationsRevokeFailed',
+            "message": `Failed to revoke the directShardOperations role on ${lease.instance} after the walk. Revoke it on that shard-local user.`
+         };
+      }));
+      return rows.filter(Boolean);
    }
 
    function printDirectShardNotes(dbStats = {}) {
