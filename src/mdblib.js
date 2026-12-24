@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 /*
  *  Name: "mdblib.js"
- *  Version: "2.12.0"
+ *  Version: "2.12.1"
  *  Description: mongosh shell helper library
  *  Disclaimer: https://raw.githubusercontent.com/tap1r/mongodb-scripts/master/DISCLAIMER.md
  *  Authors: ["tap1r <luke.prochazka@gmail.com>"]
@@ -12,6 +12,10 @@
  *  This file is mongosh-only. TopologySnapshot.fromSession() lists cluster
  *  identity; materializeNodes({ depth }) gathers remotes via child Mongo()
  *  (no load of discovery.js). resolveOptions overlays JSONC then --eval.
+ *  2.12.1: materializeNodes takes poolSize. That is the shared in-flight
+ *  cap and each child's maxPoolSize. Omitted, the child pool stays 2 and
+ *  there is no gate. A waiter inherits the slot from the caller that woke
+ *  it. Role-grant URIs omit poolSize and stay at 2.
  *  2.12.0: materializeNodes gathers children together. Each child is
  *  mdblib.for(childDb). The walk does not assign the global db.
  *  withChildSession stays the free-helper adapter. Shell hello(),
@@ -65,7 +69,7 @@
 if (typeof __lib === 'undefined') (
    __lib = {
       "name": "mdblib.js",
-      "version": "2.12.0"
+      "version": "2.12.1"
    });
 
 /*  Notes:
@@ -1456,7 +1460,7 @@ function formatLegacyMongoUri({ username = '', password = '', hosts, pathname = 
    return `mongodb://${auth}${hosts}${path}${q ? `?${q}` : ''}`;
 }
 
-function childMongoUri(host, { parent } = {}) {
+function childMongoUri(host, { parent, maxPoolSize } = {}) {
    /*
     *  Child mongodb:// to one advertised member (direct) or a shard replica
     *  set (setName/seedList). SRV parent without tls/ssl forces tls.
@@ -1471,7 +1475,8 @@ function childMongoUri(host, { parent } = {}) {
    params.delete('minPoolSize');
    params.delete('readPreference');
    params.delete('loadBalanced');
-   params.set('maxPoolSize', '2');
+   const pool = Math.max(1, Math.floor(+maxPoolSize) || 2);
+   params.set('maxPoolSize', String(pool));
    params.set('serverSelectionTimeoutMS', String(CHILD_CONNECT_TIMEOUT_MS));
    params.set('connectTimeoutMS', String(CHILD_CONNECT_TIMEOUT_MS));
    if (parts.isSrv && !params.has('tls') && !params.has('ssl')) {
@@ -1770,11 +1775,13 @@ class TopologySnapshot {
       this.nodes = out;
       return this;
    }
-   async materializeNodes({ depth, replica, sharded, gather, onProgress } = {}) {
+   async materializeNodes({ depth, replica, sharded, gather, onProgress, poolSize } = {}) {
       /*
        *  Connect to advertised remotes and run gather(node, { depth, session })
        *  on each child. session is mdblib.for(childDb). The children run
-       *  together. Shell commands still return on the current turn.
+       *  together. poolSize is the shared driver cap and each child's
+       *  maxPoolSize. Omitted, the child pool stays 2 and there is no gate.
+       *  Shell commands still return on the current turn.
        *  Shared-tier /
        *  serverless / standalone are a no-op (M0/Flex compact/autoCompact
        *  cannot run; serverless has no replica seeds). Connecting node is
@@ -1805,15 +1812,18 @@ class TopologySnapshot {
       }
 
       const targets = (this.nodes || []).filter(n => n && n.connecting !== true);
+      const pool = Math.floor(+poolSize);
+      const childPool = (Number.isFinite(pool) && pool > 0) ? pool : 0;
+      const gate = childPool ? createConcurrencyGate(childPool) : null;
       await mapPool(targets, targets.length || 1, async (node, i) => {
          if (typeof onProgress === 'function') {
             onProgress({ node, "index": i, "total": targets.length, depth });
          }
-         await this.connectAndGather(node, { parent, gather, depth });
+         await this.connectAndGather(node, { parent, gather, depth, "poolSize": childPool, gate });
       });
       return this;
    }
-   async connectAndGather(node, { parent, gather, depth } = {}) {
+   async connectAndGather(node, { parent, gather, depth, poolSize, gate } = {}) {
       const host = node && node.instance;
       if (!host || host === 'sharded' || host === 'serverless' || host === 'sharedTier') {
          const message = 'no child host';
@@ -1823,7 +1833,10 @@ class TopologySnapshot {
       }
       let mongo;
       try {
-         mongo = openChildMongo(childMongoUri(host, { parent }));
+         mongo = openChildMongo(childMongoUri(host, {
+            parent,
+            "maxPoolSize": poolSize || undefined
+         }));
          const childDb = mongo.getDB(db.getName());
          clearSessionFor(childDb);
          const session = mdblib.for(childDb);
@@ -1839,7 +1852,7 @@ class TopologySnapshot {
          if (node.configsvr && (!Array.isArray(node.shards) || !node.shards.length)) {
             node.shards = ['config'];
          }
-         node.stats = await gather(node, { depth, session });
+         node.stats = await gather(node, { depth, session, gate });
          node.error = null;
       } catch (e) {
          const message = (e && (e.errmsg || e.message)) || String(e);
@@ -1887,7 +1900,7 @@ class DbPathStats extends StorageMetrics {
    get proc() { return this.host && this.host.proc; }
    get dbPath() { return this.host && this.host.dbPath; }
    get shards() { return (this.host && this.host.shards) || []; }
-   async materialize({ concurrency, onProgress, onDatabase, handle } = {}) {
+   async materialize({ concurrency, onProgress, onDatabase, handle, gate } = {}) {
       /*
        *  Global $collStats in-flight cap. onDatabase runs when each DB's
        *  collections complete (sort + free-space rollup). Views stay
@@ -1913,7 +1926,8 @@ class DbPathStats extends StorageMetrics {
       await mapPool(work, pool, async ({ state, coll }) => {
          hudDb = state.database;
          try {
-            await coll.fetchStats(state.database.name, owningShardCache, handle);
+            const fetch = () => coll.fetchStats(state.database.name, owningShardCache, handle);
+            await (typeof gate === 'function' ? gate(fetch) : fetch());
          } finally {
             state.remaining--;
             if (state.remaining === 0 && typeof onDatabase === 'function') {
@@ -1978,6 +1992,31 @@ class MiniHud {
       process.stdout.write('\r\x1b[2K');
       this.lastWidth = 0;
    }
+}
+
+function createConcurrencyGate(limit) {
+   /*
+    *  One in-flight cap shared by every caller. The fast path checks and
+    *  increments on this turn. A waiter inherits that slot from the caller
+    *  that woke it, so the count does not drop and get taken twice.
+    */
+   const n = Math.max(1, Math.floor(+limit) || 1);
+   let active = 0;
+   const waiters = [];
+   return async function gate(fn) {
+      if (active >= n) {
+         await new Promise(resolve => { waiters.push(resolve); });
+      } else {
+         active++;
+      }
+      try {
+         return await fn();
+      } finally {
+         const wake = waiters.shift();
+         if (wake) wake();
+         else active--;
+      }
+   };
 }
 
 async function mapPool(items, concurrency, worker, onProgress) {

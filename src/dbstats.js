@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 /*
  *  Name: "dbstats.js"
- *  Version: "2.0.0"
+ *  Version: "2.0.1"
  *  Description: "DB storage stats uber script"
  *  Disclaimer: "https://raw.githubusercontent.com/tap1r/mongodb-scripts/master/DISCLAIMER.md"
  *  Authors: ["tap1r <luke.prochazka@gmail.com>"]
@@ -79,7 +79,7 @@
  *     },
  *     output: {
  *        format: <'tabular'|'table'|'nsTable'|'json'|'html'>, // 'table' aliases 'tabular'
- *        concurrency: <int>, // 0 = auto (8 mongod / 4 mongos); global $collStats in-flight cap + $stats / catalog pools (fetchDbStats / fetchCollectionInfos)
+ *        concurrency: <int>, // 0 = auto (connecting pools 8 mongod / 4 mongos). Member children share one driver cap of 8, or this value, and each child maxPoolSize matches it.
  *        verbosity: <'full'|'summary'|'summaryIdx'|'compactOnly'> // printer: full = collections+indexes+views; summary = DB rollup; summaryIdx = collections+indexes; compactOnly = compact/rebuild/wait/resync rows
  *        profile: <true|false> // default false; gather phase timings + $stats/$collStats histograms (JSON additive `profile`; preGatherMs / sinceScriptMs)
  *     },
@@ -153,7 +153,7 @@
  */
 
 (() => {
-   const __script = { "name": "dbstats.js", "version": "2.0.0" };
+   const __script = { "name": "dbstats.js", "version": "2.0.1" };
    __dbstatsScriptStarted = Date.now();
    if (typeof __lib === 'undefined') {
       /*
@@ -619,7 +619,8 @@
             try {
                await topology.materializeNodes({
                   "depth": topologyDepth(),
-                  "gather": (node, { depth, session } = {}) => gatherDbPath({
+                  "poolSize": childPoolSize(),
+                  "gather": (node, { depth, session, gate } = {}) => gatherDbPath({
                      "host": node,
                      hud,
                      "depth": depth || 'summary',
@@ -627,7 +628,8 @@
                      "profile": (profile && typeof profile.fork === 'function')
                         ? profile.fork(node && node.instance)
                         : profile,
-                     session
+                     session,
+                     gate
                   }),
                   "onProgress": ({ node, index, total }) => {
                      hud.render(
@@ -659,7 +661,7 @@
       }
    }
 
-   async function gatherDbPath({ host, hud, depth = 'expanded', hudLabel, profile, session } = {}) {
+   async function gatherDbPath({ host, hud, depth = 'expanded', hudLabel, profile, session, gate } = {}) {
       /*
        *  One session: $stats all DBs; expanded also catalogs and $collStats.
        *  Same filters as the connecting gather. hud may be a no-op MiniHud.
@@ -667,6 +669,7 @@
        *  helpers read the connecting shell.
        */
       const bound = session && session.db;
+      const limit = (fn) => (typeof gate === 'function' ? gate(fn) : fn());
       if (bound && profile && typeof profile.bindHandle === 'function') {
          profile.bindHandle(bound);
       }
@@ -719,7 +722,7 @@
          );
          const t0 = Date.now();
          try {
-            database.applyDbStats(await fetchDbStats(database.name, bound || undefined));
+            database.applyDbStats(await limit(() => fetchDbStats(database.name, bound || undefined)));
          } finally {
             if (profile && typeof profile.sampleDb === 'function')
                profile.sampleDb(database.name, Date.now() - t0);
@@ -751,10 +754,10 @@
          "shards": bound ? session.isSharded() : isSharded(),
          "skipCluster": typeof __dbstatsLacksClusterMonitor !== 'undefined' && __dbstatsLacksClusterMonitor
       };
-      const snapP = (bound
+      const snapP = limit(() => (bound
          ? session.catalog(catalogMode, catalogOpts)
          : listCatalogSnapshot(catalogMode, catalogOpts)
-      ).then(snapshot => {
+      )).then(snapshot => {
          spanEnd('catalogSnapshot', {
             "builder": snapshot.builder || null,
             "fallback": snapshot.fallback === true,
@@ -771,7 +774,7 @@
             `${prefix}[cyan]catalog[/]  ${i + 1}/${dbTotal}  ${database.name}`,
             { "force": i === 0 || i + 1 === dbTotal }
          );
-         await listDatabaseCatalog(database, collFilter, acceptCollName, catalogSnapshot, session);
+         await listDatabaseCatalog(database, collFilter, acceptCollName, catalogSnapshot, session, gate);
       });
       const usedStage = dbPath.databases.some(
          d => d.catalogSource === 'listCatalog' || d.catalogSource === 'listClusterCatalog'
@@ -791,6 +794,7 @@
       await dbPath.materialize({
          concurrency,
          "handle": bound || undefined,
+         gate,
          "onProgress": ({ database, done, inFlight, queued, total }) => {
             const n = Number.isFinite(+total) ? +total : collTotal;
             const elapsed = (Date.now() - collStarted) / 1000;
@@ -830,6 +834,17 @@
       dbPath.gatherWarnings = collectGatherWarnings(dbPath);
       mark('rollup');
       return dbPath;
+   }
+
+   function childPoolSize() {
+      /*
+       *  One driver cap for every remote member. Auto is 8 because each
+       *  child is a mongod. A set output.concurrency replaces it. The
+       *  connecting gather keeps statsConcurrency() (4 on mongos).
+       */
+      const n = +outputOptions.concurrency;
+      if (Number.isFinite(n) && n > 0) return Math.floor(n);
+      return 8;
    }
 
    function statsConcurrency(session) {
@@ -901,7 +916,7 @@
       database.catalogSource = builder;
    }
 
-   async function mergeSystemCollectionInfos(database, collFilter, acceptCollName, session) {
+   async function mergeSystemCollectionInfos(database, collFilter, acceptCollName, session, gate) {
       /*
        *  8.0+ collectionless $listCatalog hides system.* (except system.js /
        *  system.buckets.*) from non-internal users. Merge those names from
@@ -909,12 +924,17 @@
        */
       const systemName = /^(system\.|replset\.)/;
       try {
-         const infos = await fetchCollectionInfos(
+         const infos = await (typeof gate === 'function' ? gate(() => fetchCollectionInfos(
             database.name,
             { "name": systemName },
             { "nameOnly": true, "authorizedCollections": true },
             session && session.db
-         );
+         )) : fetchCollectionInfos(
+            database.name,
+            { "name": systemName },
+            { "nameOnly": true, "authorizedCollections": true },
+            session && session.db
+         ));
          const extra = (infos || []).filter(
             c => c && c.name && collFilter.test(c.name) && acceptCollName(c)
          );
@@ -933,14 +953,19 @@
       } catch (_) { /* keep snapshot collections */ }
    }
 
-   async function listDatabaseCatalogLegacy(database, collFilter, acceptCollName, session) {
+   async function listDatabaseCatalogLegacy(database, collFilter, acceptCollName, session, gate) {
       try {
-         const infos = await fetchCollectionInfos(
+         const infos = await (typeof gate === 'function' ? gate(() => fetchCollectionInfos(
             database.name,
             { "name": collFilter },
             { "nameOnly": true, "authorizedCollections": true },
             session && session.db
-         );
+         )) : fetchCollectionInfos(
+            database.name,
+            { "name": collFilter },
+            { "nameOnly": true, "authorizedCollections": true },
+            session && session.db
+         ));
          const rows = (infos || []).filter(c => c && c.name && acceptCollName(c));
          database.collections = stableSort(
             rows.filter(c => c.type !== 'view').map(c => catalogCollectionShell(database, c)),
@@ -960,7 +985,7 @@
       database.catalogSource = 'legacy';
    }
 
-   async function listDatabaseCatalog(database, collFilter, acceptCollName, catalogSnapshot, session) {
+   async function listDatabaseCatalog(database, collFilter, acceptCollName, catalogSnapshot, session, gate) {
       const builder = (catalogSnapshot && catalogSnapshot.builder) || 'legacy';
       const slice = (builder !== 'legacy' && catalogSnapshot && catalogSnapshot.byDb)
          ? (catalogSnapshot.byDb[database.name] || [])
@@ -972,12 +997,12 @@
       if (slice && !catalogSliceNeedsLegacy(database, slice, session)) {
          applyCatalogSlice(database, slice, collFilter, acceptCollName, builder, session);
          if (builder === 'listCatalog' && onEight) {
-            await mergeSystemCollectionInfos(database, collFilter, acceptCollName, session);
+            await mergeSystemCollectionInfos(database, collFilter, acceptCollName, session, gate);
          }
          return;
       }
 
-      await listDatabaseCatalogLegacy(database, collFilter, acceptCollName, session);
+      await listDatabaseCatalogLegacy(database, collFilter, acceptCollName, session, gate);
    }
 
    function sumNullable(values) {
@@ -2105,7 +2130,7 @@
       const payload = {
          "ok": 1,
          "name": 'dbstats.js',
-         "version": '2.0.0',
+         "version": '2.0.1',
          "generatedAt": new Date(),
          "hostname": dbStats.hostname || null,
          "proc": dbStats.proc || null,
