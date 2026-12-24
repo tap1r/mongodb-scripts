@@ -2,7 +2,7 @@
 (() => {
    /*
     *  Name: "rtt.js"
-    *  Version: "0.3.3"
+    *  Version: "0.3.4"
     *  Description: "reports application round trip time latency"
     *  Disclaimer: "https://raw.githubusercontent.com/tap1r/mongodb-scripts/master/DISCLAIMER.md"
     *  Authors: ["tap1r <luke.prochazka@gmail.com>"]
@@ -24,7 +24,7 @@
 
    // Syntax: mongosh [connection options] [--quiet] [-f|--file] </path/to/>rtt.js
 
-   const __script = { "name": "rtt.js", "version": "0.3.3" };
+   const __script = { "name": "rtt.js", "version": "0.3.4" };
    if (typeof driverMongoClient !== 'function') {
       /*
        *  Client options come from mdblib driverMongoClient.
