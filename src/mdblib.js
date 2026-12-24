@@ -85,7 +85,9 @@ if (typeof __lib === 'undefined') (
  *    load() does not call serverVer()/db.version(); the 4.4 floor runs on
  *    the first sessionSnapshot (ensureServerFloor). Each Mongo client has
  *    its own slot. withChildSession swaps db and starts the child slot
- *    cold; it does not copy snapshot fields. hello msg isdbgrid
+ *    cold; it does not copy snapshot fields. materializeNodes starts the
+ *    child slot with clearSessionFor and passes mdblib.for(childDb).
+ *    hello msg isdbgrid
  *    still means sharded when serverStatus is {ok:0} and listShards did not
  *    return shards. Snapshot takes serverStatus (wiredTiger:1) after hello;
  *    Atlas shared-tier (atlasVersion or *.mongodb.net host, no wiredTiger,
@@ -139,8 +141,8 @@ if (typeof __lib === 'undefined') (
  *    discovery-style child mongodb:// URIs (do not load discovery.js) and
  *    runs a gather callback on each remote. depth summary|$stats vs expanded
  *    catalog+$collStats; cluster.kind selects the walk (replica/sharded keys
- *    alias depth). Serial global-db swap via withChildSession. for(handle)
- *    binds hello, name, and snapshot and is not this walk. Do not gather mongos
+ *    alias depth). The walk passes mdblib.for(childDb) and stays serial.
+ *    withChildSession remains the free-helper adapter. Do not gather mongos
  *    local.* or config (CSRS) from the router when config members are listed.
  *    There is no MetaStats façade.
  *  - Catalog identity first, stats on demand: collection.fetchStats(),
@@ -1217,7 +1219,7 @@ class CollectionStats extends StorageMetrics {
       this.statsLoaded = true;
       return this;
    }
-   fetchStats(dbName, owningShardCache) {
+   fetchStats(dbName, owningShardCache, handle) {
       if (this.statsLoaded) return Promise.resolve(this);
       if (this._statsPromise) return this._statsPromise;
       const collName = this.name;
@@ -1232,7 +1234,7 @@ class CollectionStats extends StorageMetrics {
       }
       this._statsPromise = (async () => {
          try {
-            const raw = await $collStats(nsDb, collName, owningShardCache) || { "name": collName };
+            const raw = await $collStats(nsDb, collName, owningShardCache, handle) || { "name": collName };
             this.applyCollStats(raw, collName);
          } catch (_) {
             this.applyCollStats({ "name": `${collName} (unavailable)` }, collName);
@@ -1307,12 +1309,13 @@ class DatabaseStats extends StorageMetrics {
       });
       return this.collections.filter(c => c && c.name && c.type !== 'view');
    }
-   async fetchAllStats({ concurrency, onProgress, owningShardCache } = {}) {
+   async fetchAllStats({ concurrency, onProgress, owningShardCache, handle } = {}) {
       /*
        *  Bounded $collStats pool for this DB. Views stay nameOnly.
        *  Wraps plain {name,type} catalog rows as CollectionStats shells.
        *  owningShardCache is the gather Map (materialize passes one for the
        *  whole walk). A direct call gets a Map that dies with this call.
+       *  handle is the Database. Omitted, $collStats uses the shell client.
        */
       const dbName = this.name;
       const shardCache = (owningShardCache instanceof Map) ? owningShardCache : new Map();
@@ -1321,7 +1324,7 @@ class DatabaseStats extends StorageMetrics {
          ? Math.floor(+concurrency)
          : 8;
       if (targets.length) {
-         await mapPool(targets, pool, coll => coll.fetchStats(dbName, shardCache), onProgress);
+         await mapPool(targets, pool, coll => coll.fetchStats(dbName, shardCache, handle), onProgress);
       }
       return this;
    }
@@ -1511,8 +1514,9 @@ async function withChildSession(mongo, fn) {
     *  Serial adapter. Free helpers follow the global db. The snapshot for
     *  each Mongo client stays in the WeakMap, so this swap does not copy
     *  snapshot fields. The child entry starts cold. __collStatsOnMongos is
-    *  still one global and is restored with db. materializeNodes uses this.
-    *  mdblib.for(handle) binds hello, name, snapshot, identity, scope,
+    *  still one global and is restored with db. discovery.js still uses
+    *  this. materializeNodes passes mdblib.for(childDb) and does not
+    *  assign db. mdblib.for(handle) binds hello, name, snapshot, identity, scope,
     *  serverVer, fCV, host, hostInfo, serverCmdLineOpts, serverStatus,
     *  isAtlasPlatform, pid, nonce, bsonMax, maxMessageSizeBytes,
     *  maxWriteBatchSize, stats, collStats,
@@ -1553,10 +1557,12 @@ class HostNode {
       this.configsvr = configsvr === true;
       this.error = null;
    }
-   init({ connecting = true, preserveInstance = false } = {}) {
+   init({ connecting = true, preserveInstance = false, handle } = {}) {
+      const bound = handle && typeof handle.adminCommand === 'function';
+      const client = bound ? handle : db;
       const advertised = this.instance;
-      const snap = sessionSnapshot();
-      const helloDoc = snap.helloDoc || hello();
+      const snap = bound ? sessionSnapshot(handle) : sessionSnapshot();
+      const helloDoc = snap.helloDoc || (bound ? helloOn(handle) : hello());
       this.instance = (snap.atlasPlatform === 'serverless') ? 'serverless'
          : (snap.sharded) ? 'sharded'
             : helloDoc.me;
@@ -1565,13 +1571,14 @@ class HostNode {
       this.proc = snap.proc;
       this.dbPath = (snap.atlasPlatform === 'serverless') ? 'serverless'
          : (snap.atlasPlatform === 'sharedTier') ? 'sharedTier'
-            : (this.proc === 'mongod') ? serverCmdLineOpts().parsed.storage.dbPath
+            : (this.proc === 'mongod')
+               ? (bound ? serverCmdLineOpts(handle) : serverCmdLineOpts()).parsed.storage.dbPath
                : (this.proc === 'mongos') ? 'sharded' // dbstats relabels to cluster data (no local/metadata) when CSRS is listed
                   : 'unknown';
       if (this.proc === 'mongos') {
          this.shards = Array.isArray(snap.shardIds)
             ? snap.shardIds
-            : db.adminCommand({ "listShards": 1 }).shards.map(({ _id }) => _id);
+            : client.adminCommand({ "listShards": 1 }).shards.map(({ _id }) => _id);
       } else if (!Array.isArray(this.shards) || this.shards.length === 0) {
          this.shards = [];
       }
@@ -1760,10 +1767,9 @@ class TopologySnapshot {
    }
    async materializeNodes({ depth, replica, sharded, gather, onProgress } = {}) {
       /*
-       *  Connect to advertised remotes and run gather(node) on each child
-       *  session. Serial (global db via withChildSession). for(handle) binds
-       *  hello, name, snapshot, identity, scope, serverVer, fCV, host, stats,
-       *  and collStats. Overlapping child gathers stay TABLED.
+       *  Connect to advertised remotes and run gather(node, { depth, session })
+       *  on each child. session is mdblib.for(childDb). Serial await, one
+       *  host at a time. Overlapping child gathers stay TABLED.
        *  Shared-tier /
        *  serverless / standalone are a no-op (M0/Flex compact/autoCompact
        *  cannot run; serverless has no replica seeds). Connecting node is
@@ -1814,22 +1820,23 @@ class TopologySnapshot {
       let mongo;
       try {
          mongo = openChildMongo(childMongoUri(host, { parent }));
-         await withChildSession(mongo, async () => {
-            const keepShards = Array.isArray(node.shards) ? node.shards.slice() : [];
-            node.init({ "connecting": false, "preserveInstance": true });
-            if (keepShards.length && node.proc !== 'mongos') node.shards = keepShards;
-            let helloDoc = {};
-            try { helloDoc = hello() || {}; } catch (_) { helloDoc = {}; }
-            if (node.proc === 'mongos') node.role = 'mongos';
-            else if (helloDoc.isWritablePrimary) node.role = 'PRIMARY';
-            else if (helloDoc.secondary) node.role = 'SECONDARY';
-            if (helloDoc.configsvr) node.configsvr = true;
-            if (node.configsvr && (!Array.isArray(node.shards) || !node.shards.length)) {
-               node.shards = ['config'];
-            }
-            node.stats = await gather(node, { depth });
-            node.error = null;
-         });
+         const childDb = mongo.getDB(db.getName());
+         clearSessionFor(childDb);
+         const session = mdblib.for(childDb);
+         const keepShards = Array.isArray(node.shards) ? node.shards.slice() : [];
+         node.init({ "connecting": false, "preserveInstance": true, "handle": childDb });
+         if (keepShards.length && node.proc !== 'mongos') node.shards = keepShards;
+         let helloDoc = {};
+         try { helloDoc = session.hello() || {}; } catch (_) { helloDoc = {}; }
+         if (node.proc === 'mongos') node.role = 'mongos';
+         else if (helloDoc.isWritablePrimary) node.role = 'PRIMARY';
+         else if (helloDoc.secondary) node.role = 'SECONDARY';
+         if (helloDoc.configsvr) node.configsvr = true;
+         if (node.configsvr && (!Array.isArray(node.shards) || !node.shards.length)) {
+            node.shards = ['config'];
+         }
+         node.stats = await gather(node, { depth, session });
+         node.error = null;
       } catch (e) {
          const message = (e && (e.errmsg || e.message)) || String(e);
          node.error = message;
@@ -1876,11 +1883,12 @@ class DbPathStats extends StorageMetrics {
    get proc() { return this.host && this.host.proc; }
    get dbPath() { return this.host && this.host.dbPath; }
    get shards() { return (this.host && this.host.shards) || []; }
-   async materialize({ concurrency, onProgress, onDatabase } = {}) {
+   async materialize({ concurrency, onProgress, onDatabase, handle } = {}) {
       /*
        *  Global $collStats in-flight cap. onDatabase runs when each DB's
        *  collections complete (sort + free-space rollup). Views stay
        *  nameOnly. $stats is the caller's (applyDbStats / fetchDbStats).
+       *  handle is the Database for $collStats. Omitted, the shell client.
        */
       const pool = (Number.isFinite(+concurrency) && +concurrency > 0)
          ? Math.floor(+concurrency)
@@ -1901,7 +1909,7 @@ class DbPathStats extends StorageMetrics {
       await mapPool(work, pool, async ({ state, coll }) => {
          hudDb = state.database;
          try {
-            await coll.fetchStats(state.database.name, owningShardCache);
+            await coll.fetchStats(state.database.name, owningShardCache, handle);
          } finally {
             state.remaining--;
             if (state.remaining === 0 && typeof onDatabase === 'function') {

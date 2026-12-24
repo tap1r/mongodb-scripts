@@ -530,10 +530,10 @@
 
       const origFetch = CollectionStats.prototype.fetchStats;
       if (profile.enabled) {
-         CollectionStats.prototype.fetchStats = async function (dbName, cache) {
+         CollectionStats.prototype.fetchStats = async function (dbName, cache, handle) {
             const t0 = Date.now();
             try {
-               return await origFetch.call(this, dbName, cache);
+               return await origFetch.call(this, dbName, cache, handle);
             } finally {
                const dbn = dbName || this.dbName || '';
                profile.sampleColl(`${dbn}.${this.name}`, Date.now() - t0);
@@ -553,7 +553,7 @@
          if (topology.connecting) topology.connecting.stats = dbPath;
 
          if (topologyOptions.discover !== false) {
-            // Overlapping topology fan-out is TABLED (serial withChildSession).
+            // Overlapping topology fan-out is TABLED (serial mdblib.for, one host at a time).
             // MongoDB 8+ user-database dbStats on a shard needs the
             // shard-local directShardOperations role (mongos grant is not enough).
             const shardRole = await acquireDirectShardRoleLeases(topology);
@@ -563,12 +563,13 @@
             try {
                await topology.materializeNodes({
                   "depth": topologyDepth(),
-                  "gather": (node, { depth } = {}) => gatherDbPath({
+                  "gather": (node, { depth, session } = {}) => gatherDbPath({
                      "host": node,
                      hud,
                      "depth": depth || 'summary',
                      "hudLabel": node && node.instance,
-                     profile
+                     profile,
+                     session
                   }),
                   "onProgress": ({ node, index, total }) => {
                      hud.render(
@@ -600,18 +601,21 @@
       }
    }
 
-   async function gatherDbPath({ host, hud, depth = 'expanded', hudLabel, profile } = {}) {
+   async function gatherDbPath({ host, hud, depth = 'expanded', hudLabel, profile, session } = {}) {
       /*
        *  One session: $stats all DBs; expanded also catalogs and $collStats.
        *  Same filters as the connecting gather. hud may be a no-op MiniHud.
+       *  session is mdblib.for(childDb) on a remote member. Absent, free
+       *  helpers read the connecting shell.
        */
+      const bound = session && session.db;
       const dbPath = new DbPathStats({
          "host": host || HostNode.discover()
       });
       let { 'db': dbFilter, 'collection': collFilter, 'system': systemOpt = true } = filterOptions;
       collFilter = new RegExp(collFilter);
       const acceptCollName = systemCollectionFilter(systemOpt);
-      const concurrency = statsConcurrency();
+      const concurrency = statsConcurrency(session);
       const prefix = hudLabel ? `[cyan]node[/] ${hudLabel}  ` : '';
       const paint = (line, opts) => { if (hud && typeof hud.render === 'function') hud.render(line, opts); };
       const bar = (frac) => (hud && typeof hud.bar === 'function') ? hud.bar(frac) : '';
@@ -631,7 +635,10 @@
          if (profile && typeof profile.touch === 'function') profile.touch();
       };
 
-      let dbNames = stableSort(getDBNames(dbFilter), compareBy(v => v, 1));
+      let dbNames = stableSort(
+         bound ? session.databases(dbFilter) : getDBNames(dbFilter),
+         compareBy(v => v, 1)
+      );
       if (host && host.omitConfigDb === true) {
          // mongos cluster data (no local/metadata): user (+ admin) databases.
          // CSRS holds config; local.* is not gathered from the router.
@@ -651,7 +658,7 @@
          );
          const t0 = Date.now();
          try {
-            database.applyDbStats(await fetchDbStats(database.name));
+            database.applyDbStats(await fetchDbStats(database.name, bound || undefined));
          } finally {
             if (profile && typeof profile.sampleDb === 'function')
                profile.sampleDb(database.name, Date.now() - t0);
@@ -679,10 +686,14 @@
       const statsP = fillAllDbStats().then(() => {
          spanEnd('dbStats', { "count": dbTotal });
       });
-      const snapP = listCatalogSnapshot(catalogMode, {
-         "shards": isSharded(),
+      const catalogOpts = {
+         "shards": bound ? session.isSharded() : isSharded(),
          "skipCluster": typeof __dbstatsLacksClusterMonitor !== 'undefined' && __dbstatsLacksClusterMonitor
-      }).then(snapshot => {
+      };
+      const snapP = (bound
+         ? session.catalog(catalogMode, catalogOpts)
+         : listCatalogSnapshot(catalogMode, catalogOpts)
+      ).then(snapshot => {
          spanEnd('catalogSnapshot', {
             "builder": snapshot.builder || null,
             "fallback": snapshot.fallback === true,
@@ -699,7 +710,7 @@
             `${prefix}[cyan]catalog[/]  ${i + 1}/${dbTotal}  ${database.name}`,
             { "force": i === 0 || i + 1 === dbTotal }
          );
-         await listDatabaseCatalog(database, collFilter, acceptCollName, catalogSnapshot);
+         await listDatabaseCatalog(database, collFilter, acceptCollName, catalogSnapshot, session);
       });
       const usedStage = dbPath.databases.some(
          d => d.catalogSource === 'listCatalog' || d.catalogSource === 'listClusterCatalog'
@@ -718,6 +729,7 @@
 
       await dbPath.materialize({
          concurrency,
+         "handle": bound || undefined,
          "onProgress": ({ database, done, inFlight, queued, total }) => {
             const n = Number.isFinite(+total) ? +total : collTotal;
             const elapsed = (Date.now() - collStarted) / 1000;
@@ -749,7 +761,7 @@
 
       // Index rows exist. Summary returns before this. The flag is identity;
       // formatCompaction still requires the 50% index helper.
-      await annotateShardKeyIndexes(dbPath);
+      await annotateShardKeyIndexes(dbPath, session);
 
       dbPath.databases = stableSort(dbPath.databases, sortBy('db'));
       rollupDbPath(dbPath, dbPath.databases);
@@ -759,23 +771,28 @@
       return dbPath;
    }
 
-   function statsConcurrency() {
+   function statsConcurrency(session) {
       const n = +outputOptions.concurrency;
       if (Number.isFinite(n) && n > 0) return Math.floor(n);
-      return isSharded() ? 4 : 8;
+      const sharded = (session && typeof session.isSharded === 'function')
+         ? session.isSharded()
+         : isSharded();
+      return sharded ? 4 : 8;
    }
 
-   function viewlessTimeseries() {
+   function viewlessTimeseries(session) {
       /*
        *  FCV 9.0 stores a time series as one namespace. db.stats().collections
        *  counts that name. Below FCV 9.0 the counted namespace is
        *  system.buckets.* and the timeseries name is an extra list entry.
        *  fCV() falls back to the binary on Atlas M0/Flex.
+       *  A remote session reads that member's fCV.
        */
+      if (session && typeof session.fCV === 'function') return session.fCV(9);
       return typeof fCV === 'function' && fCV(9);
    }
 
-   function catalogSliceNeedsLegacy(database, slice) {
+   function catalogSliceNeedsLegacy(database, slice, session) {
       /*
        *  Empty or collection-less slice while $stats reports collections/views:
        *  $listCatalog missed the DB (8.0 redaction of local/config, authz, or
@@ -784,7 +801,7 @@
        *  entry.
        */
       const rows = Array.isArray(slice) ? slice : [];
-      const viewless = viewlessTimeseries();
+      const viewless = viewlessTimeseries(session);
       const hasCollection = rows.some(e => e && (
          e.type === 'collection' || (viewless && e.type === 'timeseries')
       ));
@@ -809,7 +826,7 @@
       });
    }
 
-   function applyCatalogSlice(database, slice, collFilter, acceptCollName, builder) {
+   function applyCatalogSlice(database, slice, collFilter, acceptCollName, builder, session) {
       const rows = (slice || []).filter(
          e => e && e.name && collFilter.test(e.name) && acceptCollName(e)
       );
@@ -818,12 +835,12 @@
          .map(e => catalogCollectionShell(database, e));
       const views = rows.filter(e => e.type === 'view');
       database.collections = stableSort(collections, compareBy('name', 1));
-      database.listedCollectionCount = countListedCollections(database.collections);
+      database.listedCollectionCount = countListedCollections(database.collections, session);
       database.views = stableSort(views.map(v => new ViewRef(v)), sortBy('view'));
       database.catalogSource = builder;
    }
 
-   async function mergeSystemCollectionInfos(database, collFilter, acceptCollName) {
+   async function mergeSystemCollectionInfos(database, collFilter, acceptCollName, session) {
       /*
        *  8.0+ collectionless $listCatalog hides system.* (except system.js /
        *  system.buckets.*) from non-internal users. Merge those names from
@@ -834,7 +851,8 @@
          const infos = await fetchCollectionInfos(
             database.name,
             { "name": systemName },
-            { "nameOnly": true, "authorizedCollections": true }
+            { "nameOnly": true, "authorizedCollections": true },
+            session && session.db
          );
          const extra = (infos || []).filter(
             c => c && c.name && collFilter.test(c.name) && acceptCollName(c)
@@ -849,24 +867,25 @@
             }
          }
          database.collections = stableSort([...byColl.values()], compareBy('name', 1));
-         database.listedCollectionCount = countListedCollections(database.collections);
+         database.listedCollectionCount = countListedCollections(database.collections, session);
          database.views = stableSort([...byView.values()], sortBy('view'));
       } catch (_) { /* keep snapshot collections */ }
    }
 
-   async function listDatabaseCatalogLegacy(database, collFilter, acceptCollName) {
+   async function listDatabaseCatalogLegacy(database, collFilter, acceptCollName, session) {
       try {
          const infos = await fetchCollectionInfos(
             database.name,
             { "name": collFilter },
-            { "nameOnly": true, "authorizedCollections": true }
+            { "nameOnly": true, "authorizedCollections": true },
+            session && session.db
          );
          const rows = (infos || []).filter(c => c && c.name && acceptCollName(c));
          database.collections = stableSort(
             rows.filter(c => c.type !== 'view').map(c => catalogCollectionShell(database, c)),
             compareBy('name', 1)
          );
-         database.listedCollectionCount = countListedCollections(database.collections);
+         database.listedCollectionCount = countListedCollections(database.collections, session);
          database.views = stableSort(
             rows.filter(c => c.type === 'view').map(v => new ViewRef(v)),
             sortBy('view')
@@ -880,21 +899,24 @@
       database.catalogSource = 'legacy';
    }
 
-   async function listDatabaseCatalog(database, collFilter, acceptCollName, catalogSnapshot) {
+   async function listDatabaseCatalog(database, collFilter, acceptCollName, catalogSnapshot, session) {
       const builder = (catalogSnapshot && catalogSnapshot.builder) || 'legacy';
       const slice = (builder !== 'legacy' && catalogSnapshot && catalogSnapshot.byDb)
          ? (catalogSnapshot.byDb[database.name] || [])
          : null;
+      const onEight = (session && typeof session.serverVer === 'function')
+         ? session.serverVer(8)
+         : (typeof serverVer === 'function' && serverVer(8));
 
-      if (slice && !catalogSliceNeedsLegacy(database, slice)) {
-         applyCatalogSlice(database, slice, collFilter, acceptCollName, builder);
-         if (builder === 'listCatalog' && serverVer(8)) {
-            await mergeSystemCollectionInfos(database, collFilter, acceptCollName);
+      if (slice && !catalogSliceNeedsLegacy(database, slice, session)) {
+         applyCatalogSlice(database, slice, collFilter, acceptCollName, builder, session);
+         if (builder === 'listCatalog' && onEight) {
+            await mergeSystemCollectionInfos(database, collFilter, acceptCollName, session);
          }
          return;
       }
 
-      await listDatabaseCatalogLegacy(database, collFilter, acceptCollName);
+      await listDatabaseCatalogLegacy(database, collFilter, acceptCollName, session);
    }
 
    function sumNullable(values) {
@@ -1013,20 +1035,27 @@
       return finiteKeyNumber(shardKey[field]) != null;
    }
 
-   function hashedShardKeyIndexIsDroppable() {
+   function versionAt(session) {
+      if (session && typeof session.serverVer === 'function') return (ver) => session.serverVer(ver);
+      if (typeof serverVer === 'function') return (ver) => serverVer(ver);
+      return () => false;
+   }
+
+   function hashedShardKeyIndexIsDroppable(at) {
       /*
        *  Hashed shard-key indexes may be dropped from 6.0.12, 7.0.3, and
        *  8.0 on. Test the major before the patch: 7.0.0 is not 6.0.12.
        *  5.0.22 is outside the FCV 6 gate, so this helper never sees it.
+       *  at is session.serverVer or the free serverVer.
        */
-      if (typeof serverVer !== 'function') return false;
-      if (serverVer(8)) return true;
-      if (serverVer(7)) return serverVer('7.0.3');
-      if (serverVer(6)) return serverVer('6.0.12');
+      if (typeof at !== 'function') return false;
+      if (at(8)) return true;
+      if (at(7)) return at('7.0.3');
+      if (at(6)) return at('6.0.12');
       return false;
    }
 
-   function lastShardKeyIndexNames(entries, shardKey, clusteredIndex) {
+   function lastShardKeyIndexNames(entries, shardKey, clusteredIndex, at) {
       /*
        *  isLastNonHiddenRangedShardKeyIndex. The candidate may be multikey
        *  or hidden. An alternative is another ready, non-hidden index.
@@ -1036,10 +1065,10 @@
        *  so no secondary is last. A droppable hashed key marks nothing.
        */
       if (!shardKey || typeof shardKey !== 'object') return [];
-      if (shardKeyPatternIsHashed(shardKey) && hashedShardKeyIndexIsDroppable()) return [];
+      if (shardKeyPatternIsHashed(shardKey) && hashedShardKeyIndexIsDroppable(at)) return [];
       if (clusteredCoversShardKey(clusteredIndex, shardKey)) return [];
       const list = Array.isArray(entries) ? entries : [];
-      const requireSingleKey = typeof serverVer === 'function' && serverVer(7);
+      const requireSingleKey = typeof at === 'function' && at(7);
       const names = [];
       for (const entry of list) {
          const name = entry && entry.spec && entry.spec.name;
@@ -1087,17 +1116,25 @@
       };
    }
 
-   async function readShardKeyPatterns() {
+   function sessionDb(session) {
+      return (session && session.db && typeof session.db.getSiblingDB === 'function')
+         ? session.db
+         : db;
+   }
+
+   async function readShardKeyPatterns(session) {
       /*
        *  config.collections on mongos and the CSRS. config.cache.collections
        *  on a shard mongod. Empty on an unsharded replica set. A miss keeps
        *  the rebuild label and adds no warning.
+       *  A remote session reads that member.
        */
+      const target = sessionDb(session);
       const keys = new Map();
       const pull = async (collName) => {
          try {
             const docs = await drainAggCursor(
-               db.getSiblingDB('config').getCollection(collName).find({}, { "_id": 1, "key": 1 })
+               target.getSiblingDB('config').getCollection(collName).find({}, { "_id": 1, "key": 1 })
             );
             for (const doc of docs) {
                if (!doc || typeof doc._id !== 'string' || !doc._id) continue;
@@ -1112,7 +1149,7 @@
       return keys;
    }
 
-   async function readShardKeyIndexSpecs(namespaces) {
+   async function readShardKeyIndexSpecs(namespaces, session) {
       /*
        *  One $listCatalog for the namespaces that have a shard key. A stored
        *  namespace is not read again, including an empty index list on a
@@ -1120,10 +1157,11 @@
        *  through to getIndexes. getIndexes has no multikey flag, so those
        *  entries are not multikey and a second prefix stays rebuild.
        */
+      const target = sessionDb(session);
       const byNs = new Map();
       try {
          const docs = await drainAggCursor(
-            db.getSiblingDB('admin').aggregate([
+            target.getSiblingDB('admin').aggregate([
                { "$listCatalog": {} },
                {
                   "$project": {
@@ -1137,7 +1175,7 @@
                      "md.options.clusteredIndex": 1
                   }
                }
-            ], catalogAggOptions("run by dbstats.js shard-key indexes"))
+            ], catalogAggOptions("run by dbstats.js shard-key indexes", session && session.db))
          );
          for (const doc of docs) {
             const row = catalogShardKeyIndexRow(doc);
@@ -1152,21 +1190,21 @@
       }
       if (!missing.length) return byNs;
 
-      await mapPool(missing, statsConcurrency(), async (ns) => {
+      await mapPool(missing, statsConcurrency(session), async (ns) => {
          const dot = ns.indexOf('.');
          if (dot < 1) return;
          const dbName = ns.slice(0, dot);
          const collName = ns.slice(dot + 1);
          try {
             await Promise.resolve();
-            let infos = db.getSiblingDB(dbName).getCollectionInfos({ "name": collName });
+            let infos = target.getSiblingDB(dbName).getCollectionInfos({ "name": collName });
             if (infos && typeof infos.then === 'function') infos = await infos;
             const info = Array.isArray(infos)
                ? infos.find(row => row && row.name === collName)
                : null;
             const clusteredIndex = info && info.options ? info.options.clusteredIndex : undefined;
             await Promise.resolve();
-            let raw = db.getSiblingDB(dbName).getCollection(collName).getIndexes();
+            let raw = target.getSiblingDB(dbName).getCollection(collName).getIndexes();
             if (raw && typeof raw.then === 'function') raw = await raw;
             const indexes = (Array.isArray(raw) ? raw : []).map(spec => ({
                "spec": (spec && typeof spec === 'object') ? spec : {},
@@ -1179,13 +1217,18 @@
       return byNs;
    }
 
-   async function annotateShardKeyIndexes(dbPath) {
+   async function annotateShardKeyIndexes(dbPath, session) {
       /*
        *  FCV 6.0+ only. Pre-6.0 keeps rebuild. Exact namespace match.
        *  A timeseries view versus system.buckets is a miss.
+       *  A remote session reads that member's fCV and config.
        */
-      if (typeof fCV !== 'function' || !fCV(6)) return;
-      const shardKeys = await readShardKeyPatterns();
+      const fcvAt = (session && typeof session.fCV === 'function')
+         ? (ver) => session.fCV(ver)
+         : (ver) => (typeof fCV === 'function' && fCV(ver));
+      if (!fcvAt(6)) return;
+      const at = versionAt(session);
+      const shardKeys = await readShardKeyPatterns(session);
       if (!shardKeys.size) return;
 
       const wanted = new Set();
@@ -1199,14 +1242,14 @@
       }
       if (!wanted.size) return;
 
-      const specs = await readShardKeyIndexSpecs(wanted);
+      const specs = await readShardKeyIndexSpecs(wanted, session);
       for (const database of dbPath.databases || []) {
          for (const collection of database.collections || []) {
             const ns = `${database.name}.${catalogName(collection)}`;
             const spec = specs.get(ns);
             const shardKey = shardKeys.get(ns);
             if (!spec || !shardKey) continue;
-            const last = new Set(lastShardKeyIndexNames(spec.indexes, shardKey, spec.clusteredIndex));
+            const last = new Set(lastShardKeyIndexNames(spec.indexes, shardKey, spec.clusteredIndex, at));
             if (!last.size) continue;
             for (const index of collection.indexes || []) {
                if (last.has(index.name)) index.shardKeyIndex = true;
@@ -1256,13 +1299,13 @@
       return mode === 'exclude' || mode === 'only';
    }
 
-   function countListedCollections(infos = []) {
+   function countListedCollections(infos = [], session) {
       /*
        *  Compare to $stats.collections. Below FCV 9.0 a timeseries name is
        *  extra (system.buckets.* is the counted collection). On FCV 9.0 the
        *  timeseries name is that collection.
        */
-      const countTimeseries = viewlessTimeseries();
+      const countTimeseries = viewlessTimeseries(session);
       return (infos || []).reduce((n, c) => {
          if (!c) return n;
          if (!countTimeseries && c.type === 'timeseries') return n;
@@ -3821,10 +3864,16 @@
    }
 
    async function withDirectShardSession(instance, parent, fn) {
+      /*
+       *  Shard-local grant and revoke on the child Database.
+       *  Does not assign the global db.
+       */
       let mongo;
       try {
          mongo = openChildMongo(childMongoUri(instance, { parent }));
-         return await withChildSession(mongo, fn);
+         const childDb = mongo.getDB(db.getName());
+         clearSessionFor(childDb);
+         return await fn(mdblib.for(childDb));
       } finally {
          closeChildMongo(mongo);
       }
@@ -3837,13 +3886,13 @@
        *  Cluster-wide grantRolesToUser on mongos does not update that user.
        */
       try {
-         return await withDirectShardSession(instance, parent, () => {
-            const cs = db.adminCommand({ "connectionStatus": 1 }) || {};
+         return await withDirectShardSession(instance, parent, (session) => {
+            const cs = session.db.adminCommand({ "connectionStatus": 1 }) || {};
             const roles = (cs.authInfo && cs.authInfo.authenticatedUserRoles) || [];
             if (hasDirectShardOperationsRole(roles)) return 'already';
-            const helloDoc = hello() || {};
+            const helloDoc = session.hello() || {};
             if (!helloDoc.isWritablePrimary) return 'not_primary';
-            const res = db.getSiblingDB(user.db).runCommand({
+            const res = session.db.getSiblingDB(user.db).runCommand({
                "grantRolesToUser": user.user,
                "roles": [{ "role": 'directShardOperations', "db": 'admin' }],
                "writeConcern": { "w": 'majority', "wtimeout": 10000 }
@@ -3859,8 +3908,8 @@
 
    async function tryDirectShardRoleRevoke(instance, user, parent) {
       try {
-         return await withDirectShardSession(instance, parent, () => {
-            const res = db.getSiblingDB(user.db).runCommand({
+         return await withDirectShardSession(instance, parent, (session) => {
+            const res = session.db.getSiblingDB(user.db).runCommand({
                "revokeRolesFromUser": user.user,
                "roles": [{ "role": 'directShardOperations', "db": 'admin' }],
                "writeConcern": { "w": 'majority', "wtimeout": 10000 }
