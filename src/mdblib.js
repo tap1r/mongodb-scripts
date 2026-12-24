@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 /*
  *  Name: "mdblib.js"
- *  Version: "2.12.4"
+ *  Version: "2.12.5"
  *  Description: mongosh shell helper library
  *  Disclaimer: https://raw.githubusercontent.com/tap1r/mongodb-scripts/master/DISCLAIMER.md
  *  Authors: ["tap1r <luke.prochazka@gmail.com>"]
@@ -12,6 +12,11 @@
  *  This file is mongosh-only. TopologySnapshot.fromSession() lists cluster
  *  identity; materializeNodes({ depth }) gathers remotes via child Mongo()
  *  (no load of discovery.js). resolveOptions overlays JSONC then --eval.
+ *  2.12.5: driverMongoClient reads __serviceProvider, then
+ *  _serviceProvider, then getRawClient(), then the mongoClient field.
+ *  A miss returns null. driverCommand uses shell runCommand, which
+ *  does not overlap. rtt.js, niceDeleteMany.js, and ctxDemo.js call
+ *  that helper.
  *  2.12.4: fetchSessionSnapshot fills a child snapshot from driver
  *  commands. hostInfo, buildInfo, getParameter, and getCmdLineOpts
  *  run together. A mongod hello skips listShards. init reads the
@@ -83,7 +88,7 @@
 if (typeof __lib === 'undefined') (
    __lib = {
       "name": "mdblib.js",
-      "version": "2.12.4"
+      "version": "2.12.5"
    });
 
 /*  Notes:
@@ -3654,9 +3659,43 @@ async function awaitPlain(value) {
    return value;
 }
 
+function shellServiceProvider(mongo) {
+   /*
+    *  Mongosh 0.8 (MONGOSH-591) stores the provider on __serviceProvider.
+    *  _serviceProvider is a getter and throws while that field is null.
+    *  Shells before that release keep a _serviceProvider field and have
+    *  no double-underscore property. Read the field first so a missing
+    *  provider stays null.
+    */
+   if (!mongo || (typeof mongo !== 'object' && typeof mongo !== 'function')) return null;
+   if (mongo.__serviceProvider) return mongo.__serviceProvider;
+   try {
+      if (mongo._serviceProvider) return mongo._serviceProvider;
+   } catch (_) { /* getter throws when this Mongo is not connected */ }
+   return null;
+}
+
 function driverMongoClient(handle) {
+   /*
+    *  Node driver MongoClient for this Database.
+    *  getRawClient() is the method since mongosh 1.6. The mongoClient
+    *  field is the older public field and is still present in 2.14.
+    *  Either provider spelling may hold them. A shell that moves both
+    *  returns null, and driverCommand uses shell runCommand. That call
+    *  is synchronous and does not overlap.
+    */
    const mongo = handle && typeof handle.getMongo === 'function' && handle.getMongo();
-   return mongo && mongo._serviceProvider && mongo._serviceProvider.mongoClient;
+   const provider = shellServiceProvider(mongo);
+   if (!provider || (typeof provider !== 'object' && typeof provider !== 'function')) return null;
+   try {
+      if (typeof provider.getRawClient === 'function') {
+         const raw = provider.getRawClient();
+         if (raw && typeof raw.db === 'function') return raw;
+      }
+   } catch (_) { /* method missing or removed */ }
+   const field = provider.mongoClient;
+   if (field && typeof field.db === 'function') return field;
+   return null;
 }
 
 function driverCommand(handle, command) {

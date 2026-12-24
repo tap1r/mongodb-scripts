@@ -25,6 +25,23 @@
    // Syntax: mongosh [connection options] [--quiet] [-f|--file] </path/to/>rtt.js
 
    const __script = { "name": "rtt.js", "version": "0.3.3" };
+   if (typeof driverMongoClient !== 'function') {
+      /*
+       *  Client options come from mdblib driverMongoClient.
+       *  Search path matches the other loaders.
+       */
+      if (typeof __lib !== 'undefined') {
+         throw new Error('mdblib.js is loaded and has no driverMongoClient');
+      }
+      const name = 'mdblib.js';
+      const dirs = [process.env.MDBLIB, `${process.env.HOME}/.mongodb`, '.'];
+      const dir = dirs.find(path => path && fs.existsSync(`${path}/${name}`));
+      if (!dir) throw new Error(`${name} was not on $MDBLIB, ~/.mongodb, or the working directory`);
+      load(`${dir}/${name}`);
+      if (typeof driverMongoClient !== 'function') {
+         throw new Error('mdblib.js has no driverMongoClient');
+      }
+   }
    const banner = `\n\x1b[33m#### Running script ${__script.name} v${__script.version} on shell v${version()}\x1b[0m\n`;
    console.clear();
    console.log(banner);
@@ -38,18 +55,23 @@
 
    function mongoOptions() {
       /*
-       *  returns MongoClient() options to construct new connections
+       *  returns MongoClient() options to construct new connections.
+       *  driverMongoClient is the mdblib lookup. A miss has no shell
+       *  substitute for these options.
        */
+      const client = driverMongoClient(db);
+      const options = client && client.options;
+      if (!options) throw new Error('driver client options are not available');
       const {
          username = null,
          password = null,
          'source': authSource = 'admin',
          'mechanism': authMech = 'DEFAULT'
-      } = db.getMongo().__serviceProvider.mongoClient.options?.credentials ?? {};
+      } = options.credentials ?? {};
       const {
          compressors = ['none'],
          tls = false
-      } = db.getMongo().__serviceProvider.mongoClient.options;
+      } = options;
 
       return [username, password, authSource, authMech, compressors, tls];
    }

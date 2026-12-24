@@ -61,6 +61,24 @@
     *  Start user defined options defaults
     */
 
+   if (typeof driverMongoClient !== 'function') {
+      /*
+       *  ReadPreference comes from mdblib driverMongoClient.
+       *  URI helpers and the serverStatus generator stay in this file.
+       */
+      if (typeof __lib !== 'undefined') {
+         throw new Error('mdblib.js is loaded and has no driverMongoClient');
+      }
+      const name = 'mdblib.js';
+      const dirs = [process.env.MDBLIB, `${process.env.HOME}/.mongodb`, '.'];
+      const dir = dirs.find(path => path && fs.existsSync(`${path}/${name}`));
+      if (!dir) throw new Error(`${name} was not on $MDBLIB, ~/.mongodb, or the working directory`);
+      load(`${dir}/${name}`);
+      if (typeof driverMongoClient !== 'function') {
+         throw new Error('mdblib.js has no driverMongoClient');
+      }
+   }
+
    if (typeof dbName !== 'string' || !dbName) throw new Error('db name must be defined');
    if (typeof collName !== 'string' || !collName) throw new Error('collection name must be defined');
    typeof filter !== 'object' && (filter = {});
@@ -105,7 +123,8 @@
    }
 
    // colour tags ([red]/[yellow]/[/] …) expanded on TTY; tags+CSI stripped when piped.
-   // Inlined from mdblib.js / autoCompact.js — do not load() mdblib.
+   // ANSI tags stay inlined from mdblib.js / autoCompact.js.
+   // The driver client is driverMongoClient from the mdblib load above.
    const ansiTags = [
       { "tag": "\/", "code": 0 },
       { "tag": "bold", "code": 1 },
@@ -1663,7 +1682,8 @@
        *  cursor.readPref(); RunCommandCursor has no readPref().
        */
       try {
-         const ReadPreference = db.getMongo()._serviceProvider.mongoClient.db(dbName).readPreference.constructor;
+         const client = driverMongoClient(db);
+         const ReadPreference = client && client.db(dbName).readPreference.constructor;
          if (typeof ReadPreference.fromOptions === 'function') {
             return ReadPreference.fromOptions({ "readPreference": cmdRP }) ?? cmdRP;
          }

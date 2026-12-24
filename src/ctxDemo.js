@@ -14,7 +14,9 @@
     *
     *  Notes:
     *  - mongosh only
-    *  - sections 0–7 use a stand-in library defined in this file
+    *  - sections 0–7 use a stand-in library defined in this file.
+    *    The driver client is driverMongoClient from mdblib.js when that
+    *    file is on $MDBLIB, ~/.mongodb, or the working directory
     *  - section 8 loads mdblib.js when for() is not already loaded, from
     *    $MDBLIB, ~/.mongodb, or the working directory. It prints pass or fail
     *    for name, identity, the lexical trap, a shared snapshot, scope,
@@ -96,8 +98,12 @@
     *  Promise.all keep one hello in flight per member.
     */
    function commandAsync(handle, command) {
-      const mongo = handle.getMongo();
-      const client = mongo && mongo._serviceProvider && mongo._serviceProvider.mongoClient;
+      /*
+       *  driverMongoClient is the mdblib lookup. This stand-in does not
+       *  add a primary read preference: a direct member keeps the client's
+       *  preference. A miss uses shell runCommand, which does not overlap.
+       */
+      const client = typeof driverMongoClient === 'function' ? driverMongoClient(handle) : null;
       if (client && typeof client.db === 'function') {
          return client.db(handle.getName()).command(command);
       }
@@ -323,10 +329,24 @@
    const admin = db.getSiblingDB('admin');
    const configDb = db.getSiblingDB('config');
 
+   if (typeof driverMongoClient !== 'function' && typeof __lib === 'undefined') {
+      /*
+       *  Stand-in commands use mdblib driverMongoClient. The facade in
+       *  this file stays the stand-in. Section 8 still skips a second load.
+       */
+      try {
+         const dirs = [process.env.MDBLIB, `${process.env.HOME}/.mongodb`, '.'];
+         const dir = dirs.find(path => path && fs.existsSync(`${path}/mdblib.js`));
+         if (dir) load(`${dir}/mdblib.js`);
+      } catch (e) {
+         console.log(`mdblib.js did not load: ${scrub(e && (e.errmsg || e.message) || e)}`);
+      }
+   }
+
    explain(`
-   Sections 0–7 walk a stand-in library. They do not load mdblib.js.
+   Sections 0–7 walk a stand-in library. The driver client is mdblib driverMongoClient.
    Each of those sections prints the use case, the restriction, and the values to read.
-   Section 8 loads the real mdblib.js and prints pass or fail for the shell client.
+   Section 8 checks that library and prints pass or fail for the shell client.
    `);
 
    /*
