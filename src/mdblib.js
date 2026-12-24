@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 /*
  *  Name: "mdblib.js"
- *  Version: "2.12.5"
+ *  Version: "2.13.0"
  *  Description: mongosh shell helper library
  *  Disclaimer: https://raw.githubusercontent.com/tap1r/mongodb-scripts/master/DISCLAIMER.md
  *  Authors: ["tap1r <luke.prochazka@gmail.com>"]
@@ -12,6 +12,10 @@
  *  This file is mongosh-only. TopologySnapshot.fromSession() lists cluster
  *  identity; materializeNodes({ depth }) gathers remotes via child Mongo()
  *  (no load of discovery.js). resolveOptions overlays JSONC then --eval.
+ *  2.13.0: $collStats, $listCatalog, and $listClusterCatalog open
+ *  with driver aggregate(). The caller's read preference stays.
+ *  promoteLongs stays false. A miss uses shell aggregate().
+ *  drainAggCursor still drains the cursor.
  *  2.12.5: driverMongoClient reads __serviceProvider, then
  *  _serviceProvider, then getRawClient(), then the mongoClient field.
  *  A miss returns null. driverCommand uses shell runCommand, which
@@ -88,7 +92,7 @@
 if (typeof __lib === 'undefined') (
    __lib = {
       "name": "mdblib.js",
-      "version": "2.12.5"
+      "version": "2.13.0"
    });
 
 /*  Notes:
@@ -138,7 +142,9 @@ if (typeof __lib === 'undefined') (
  *    a value below 1 byte stays on the byte scale.
  *  - $collStats is async; callers must await it (user-defined async is not
  *    rewriter-awaited). Do not await the aggregate cursor (thenable drains).
- *    Drain via drainAggCursor / driver _cursor.toArray() (native Promise) so
+ *    The open is driver aggregate() with the caller's read preference.
+ *    promoteLongs stays false. A miss uses shell aggregate().
+ *    Drain via drainAggCursor / driver toArray() (native Promise) so
  *    mapPool overlaps.
  *  - $listCatalog (6.0+, collectionless admin) and $listClusterCatalog
  *    (8.0.10+, admin = cluster) list namespaces as { db, name, type }.
@@ -3730,6 +3736,32 @@ function driverListCollections(handle, filter, options) {
    return dbh.listCollections(filter || {}, opts);
 }
 
+function driverAggregateCursor(handle, collName, pipeline, options) {
+   /*
+    *  Driver aggregate cursor, or null when the client is missing.
+    *  No collection name is a database aggregate ($listCatalog).
+    *  The caller's readPreference and readConcern stay. Shell aggregate
+    *  sets promoteLongs false, and this cursor does too, so a size above
+    *  2^53 stays a Long. A miss uses shell aggregate. That open does
+    *  not overlap.
+    */
+   const client = driverMongoClient(handle);
+   if (!client || typeof client.db !== 'function') return null;
+   const dbh = client.db(handle.getName());
+   const opts = Object.assign({
+      "serializeFunctions": true,
+      "promoteLongs": false
+   }, options || {});
+   if (collName == null) {
+      if (typeof dbh.aggregate !== 'function') return null;
+      return dbh.aggregate(pipeline, opts);
+   }
+   if (typeof dbh.collection !== 'function') return null;
+   const coll = dbh.collection(String(collName));
+   if (!coll || typeof coll.aggregate !== 'function') return null;
+   return coll.aggregate(pipeline, opts);
+}
+
 async function fetchDbStats(dbName, handle) {
    /*
     *  Async $stats. driver command() + awaitPlain so mapPool overlaps.
@@ -4044,10 +4076,13 @@ async function $listCatalog(handle) {
       }
    ];
    const target = databaseOf(handle);
+   const admin = target.getSiblingDB('admin');
+   const aggOptions = catalogAggOptions(
+      `run by ${__lib.name} $listCatalog`, handle
+   );
    const docs = await drainAggCursor(
-      target.getSiblingDB('admin').aggregate(pipeline, catalogAggOptions(
-         `run by ${__lib.name} $listCatalog`, handle
-      ))
+      driverAggregateCursor(admin, null, pipeline, aggOptions)
+         || admin.aggregate(pipeline, aggOptions)
    );
    return dedupeCatalogEntries(docs.map(normalizeCatalogEntry).filter(Boolean));
 }
@@ -4077,10 +4112,13 @@ async function $listClusterCatalog({ shards = false } = {}, handle) {
       { "$project": project }
    ];
    const target = databaseOf(handle);
+   const admin = target.getSiblingDB('admin');
+   const aggOptions = catalogAggOptions(
+      `run by ${__lib.name} $listClusterCatalog`, handle
+   );
    const docs = await drainAggCursor(
-      target.getSiblingDB('admin').aggregate(pipeline, catalogAggOptions(
-         `run by ${__lib.name} $listClusterCatalog`, handle
-      ))
+      driverAggregateCursor(admin, null, pipeline, aggOptions)
+         || admin.aggregate(pipeline, aggOptions)
    );
    return dedupeCatalogEntries(docs.map(normalizeCatalogEntry).filter(Boolean));
 }
@@ -4167,7 +4205,8 @@ async function $collStats(dbName, collName = '', owningShardCache = null, handle
    /*
     *  $collStats wrapper. Always a Promise — await the call.
     *  Live aggregate cursors are thenable; awaiting the cursor drains it.
-    *  Drain via drainAggCursor (driver _cursor.toArray()).
+    *  The open is driver aggregate(). The caller's read preference stays.
+    *  Drain via drainAggCursor. A miss uses shell aggregate().
     *  Per-index shard merge: the first row is renamed to storageSize /
     *  freeStorageSize; later shards must sum those renamed fields. Summing
     *  "file size in bytes" on the accumulator keeps only the last shard.
@@ -4556,7 +4595,11 @@ async function $collStats(dbName, collName = '', owningShardCache = null, handle
    }
 
    try {
-      const docs = await drainAggCursor(namespace.aggregate(pipeline, options));
+      const dbHandle = target.getSiblingDB(name);
+      const docs = await drainAggCursor(
+         driverAggregateCursor(dbHandle, collName, pipeline, options)
+            || namespace.aggregate(pipeline, options)
+      );
       results = docs[0];
       results = await markPartialShardStats(results, name, collName, owningShardCache, handle);
    } catch (e) {
