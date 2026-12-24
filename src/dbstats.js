@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 /*
  *  Name: "dbstats.js"
- *  Version: "1.2.22"
+ *  Version: "2.0.0"
  *  Description: "DB storage stats uber script"
  *  Disclaimer: "https://raw.githubusercontent.com/tap1r/mongodb-scripts/master/DISCLAIMER.md"
  *  Authors: ["tap1r <luke.prochazka@gmail.com>"]
@@ -153,7 +153,7 @@
  */
 
 (() => {
-   const __script = { "name": "dbstats.js", "version": "1.2.22" };
+   const __script = { "name": "dbstats.js", "version": "2.0.0" };
    __dbstatsScriptStarted = Date.now();
    if (typeof __lib === 'undefined') {
       /*
@@ -435,6 +435,7 @@
       const coll = [];
       const dbs = [];
       const spans = {};
+      const handleNodes = new WeakMap();
       let mark = t0;
       let scope = 'connecting';
       const pushPhase = (name, ms, extra) => {
@@ -482,13 +483,63 @@
             delete spans[name];
          },
          touch() { mark = Date.now(); },
-         sampleDb(name, durationMs) {
+         sampleDb(name, durationMs, node) {
             if (enabled !== true) return;
-            dbs.push({ "db": name, "ms": durationMs, "node": scope });
+            dbs.push({ "db": name, "ms": durationMs, "node": node || scope });
          },
-         sampleColl(ns, durationMs) {
+         sampleColl(ns, durationMs, node) {
             if (enabled !== true) return;
-            coll.push({ "ns": ns, "ms": durationMs, "node": scope });
+            coll.push({ "ns": ns, "ms": durationMs, "node": node || scope });
+         },
+         nodeForHandle(handle) {
+            return (handle && handleNodes.get(handle)) || scope;
+         },
+         fork(nodeName) {
+            /*
+             *  One clock and one node label per member gather. Pushes land
+             *  on this profile. A shared mark would bill every member to
+             *  whichever gather ran last.
+             */
+            const localScope = nodeName || 'remote';
+            const localSpans = {};
+            let localMark = Date.now();
+            return {
+               "enabled": enabled === true,
+               setScope() {},
+               phase(name, extra) {
+                  if (enabled !== true) return;
+                  const n = Date.now();
+                  phases.push(Object.assign({
+                     "name": name, "node": localScope, "ms": n - localMark
+                  }, extra || {}));
+                  localMark = n;
+               },
+               start(name) {
+                  if (enabled !== true) return;
+                  localSpans[name] = Date.now();
+               },
+               end(name, extra) {
+                  if (enabled !== true) return;
+                  const n = Date.now();
+                  const t = (localSpans[name] != null) ? localSpans[name] : localMark;
+                  phases.push(Object.assign({
+                     "name": name, "node": localScope, "ms": n - t
+                  }, extra || {}));
+                  delete localSpans[name];
+               },
+               touch() { localMark = Date.now(); },
+               sampleDb(name, durationMs) {
+                  if (enabled !== true) return;
+                  dbs.push({ "db": name, "ms": durationMs, "node": localScope });
+               },
+               sampleColl(ns, durationMs) {
+                  if (enabled !== true) return;
+                  coll.push({ "ns": ns, "ms": durationMs, "node": localScope });
+               },
+               bindHandle(handle) {
+                  if (handle) handleNodes.set(handle, localScope);
+               }
+            };
          },
          finalize(extra) {
             if (enabled !== true) return null;
@@ -536,7 +587,11 @@
                return await origFetch.call(this, dbName, cache, handle);
             } finally {
                const dbn = dbName || this.dbName || '';
-               profile.sampleColl(`${dbn}.${this.name}`, Date.now() - t0);
+               profile.sampleColl(
+                  `${dbn}.${this.name}`,
+                  Date.now() - t0,
+                  profile.nodeForHandle(handle)
+               );
             }
          };
       }
@@ -553,7 +608,8 @@
          if (topology.connecting) topology.connecting.stats = dbPath;
 
          if (topologyOptions.discover !== false) {
-            // Overlapping topology fan-out is TABLED (serial mdblib.for, one host at a time).
+            // Member gathers run together. Each child is mdblib.for. Shell
+            // commands still return on the current turn.
             // MongoDB 8+ user-database dbStats on a shard needs the
             // shard-local directShardOperations role (mongos grant is not enough).
             const shardRole = await acquireDirectShardRoleLeases(topology);
@@ -568,7 +624,9 @@
                      hud,
                      "depth": depth || 'summary',
                      "hudLabel": node && node.instance,
-                     profile,
+                     "profile": (profile && typeof profile.fork === 'function')
+                        ? profile.fork(node && node.instance)
+                        : profile,
                      session
                   }),
                   "onProgress": ({ node, index, total }) => {
@@ -609,6 +667,9 @@
        *  helpers read the connecting shell.
        */
       const bound = session && session.db;
+      if (bound && profile && typeof profile.bindHandle === 'function') {
+         profile.bindHandle(bound);
+      }
       const dbPath = new DbPathStats({
          "host": host || HostNode.discover()
       });
@@ -2044,7 +2105,7 @@
       const payload = {
          "ok": 1,
          "name": 'dbstats.js',
-         "version": '1.2.22',
+         "version": '2.0.0',
          "generatedAt": new Date(),
          "hostname": dbStats.hostname || null,
          "proc": dbStats.proc || null,

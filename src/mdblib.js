@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 /*
  *  Name: "mdblib.js"
- *  Version: "2.11.0"
+ *  Version: "2.12.0"
  *  Description: mongosh shell helper library
  *  Disclaimer: https://raw.githubusercontent.com/tap1r/mongodb-scripts/master/DISCLAIMER.md
  *  Authors: ["tap1r <luke.prochazka@gmail.com>"]
@@ -12,6 +12,10 @@
  *  This file is mongosh-only. TopologySnapshot.fromSession() lists cluster
  *  identity; materializeNodes({ depth }) gathers remotes via child Mongo()
  *  (no load of discovery.js). resolveOptions overlays JSONC then --eval.
+ *  2.12.0: materializeNodes gathers children together. Each child is
+ *  mdblib.for(childDb). The walk does not assign the global db.
+ *  withChildSession stays the free-helper adapter. Shell hello(),
+ *  listDatabases, and getIndexes still return on the current turn.
  *  2.11.0: for(handle) also binds bsonMax, maxMessageSizeBytes, and
  *  maxWriteBatchSize. They come from that client's hello and are cached
  *  on its session slot. A missing field keeps the historic default.
@@ -61,7 +65,7 @@
 if (typeof __lib === 'undefined') (
    __lib = {
       "name": "mdblib.js",
-      "version": "2.11.0"
+      "version": "2.12.0"
    });
 
 /*  Notes:
@@ -141,8 +145,9 @@ if (typeof __lib === 'undefined') (
  *    discovery-style child mongodb:// URIs (do not load discovery.js) and
  *    runs a gather callback on each remote. depth summary|$stats vs expanded
  *    catalog+$collStats; cluster.kind selects the walk (replica/sharded keys
- *    alias depth). The walk passes mdblib.for(childDb) and stays serial.
- *    withChildSession remains the free-helper adapter. Do not gather mongos
+ *    alias depth). The walk passes mdblib.for(childDb) and gathers those
+ *    children together. withChildSession remains the free-helper adapter.
+ *    Do not gather mongos
  *    local.* or config (CSRS) from the router when config members are listed.
  *    There is no MetaStats façade.
  *  - Catalog identity first, stats on demand: collection.fetchStats(),
@@ -1768,8 +1773,8 @@ class TopologySnapshot {
    async materializeNodes({ depth, replica, sharded, gather, onProgress } = {}) {
       /*
        *  Connect to advertised remotes and run gather(node, { depth, session })
-       *  on each child. session is mdblib.for(childDb). Serial await, one
-       *  host at a time. Overlapping child gathers stay TABLED.
+       *  on each child. session is mdblib.for(childDb). The children run
+       *  together. Shell commands still return on the current turn.
        *  Shared-tier /
        *  serverless / standalone are a no-op (M0/Flex compact/autoCompact
        *  cannot run; serverless has no replica seeds). Connecting node is
@@ -1800,13 +1805,12 @@ class TopologySnapshot {
       }
 
       const targets = (this.nodes || []).filter(n => n && n.connecting !== true);
-      for (let i = 0; i < targets.length; i++) {
-         const node = targets[i];
+      await mapPool(targets, targets.length || 1, async (node, i) => {
          if (typeof onProgress === 'function') {
-            onProgress({ node, index: i, total: targets.length, depth });
+            onProgress({ node, "index": i, "total": targets.length, depth });
          }
          await this.connectAndGather(node, { parent, gather, depth });
-      }
+      });
       return this;
    }
    async connectAndGather(node, { parent, gather, depth } = {}) {
