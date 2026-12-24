@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 /*
  *  Name: "mdblib.js"
- *  Version: "2.12.3"
+ *  Version: "2.12.4"
  *  Description: mongosh shell helper library
  *  Disclaimer: https://raw.githubusercontent.com/tap1r/mongodb-scripts/master/DISCLAIMER.md
  *  Authors: ["tap1r <luke.prochazka@gmail.com>"]
@@ -12,6 +12,11 @@
  *  This file is mongosh-only. TopologySnapshot.fromSession() lists cluster
  *  identity; materializeNodes({ depth }) gathers remotes via child Mongo()
  *  (no load of discovery.js). resolveOptions overlays JSONC then --eval.
+ *  2.12.4: fetchSessionSnapshot fills a child snapshot from driver
+ *  commands. hostInfo, buildInfo, getParameter, and getCmdLineOpts
+ *  run together. A mongod hello skips listShards. init reads the
+ *  cache, including storageDbPath. Shell sessionSnapshot(),
+ *  hostInfo(), and serverCmdLineOpts() stay synchronous.
  *  2.12.3: materializeNodes takes prepare and finish. Both run on
  *  the one child session. prepare runs before the gather, and
  *  finish runs before close. A driver hello is stored so init
@@ -78,7 +83,7 @@
 if (typeof __lib === 'undefined') (
    __lib = {
       "name": "mdblib.js",
-      "version": "2.12.3"
+      "version": "2.12.4"
    });
 
 /*  Notes:
@@ -1591,7 +1596,9 @@ class HostNode {
       this.dbPath = (snap.atlasPlatform === 'serverless') ? 'serverless'
          : (snap.atlasPlatform === 'sharedTier') ? 'sharedTier'
             : (this.proc === 'mongod')
-               ? (bound ? serverCmdLineOpts(handle) : serverCmdLineOpts()).parsed.storage.dbPath
+               ? (typeof snap.storageDbPath === 'string'
+                  ? snap.storageDbPath
+                  : (bound ? serverCmdLineOpts(handle) : serverCmdLineOpts()).parsed.storage.dbPath)
                : (this.proc === 'mongos') ? 'sharded' // dbstats relabels to cluster data (no local/metadata) when CSRS is listed
                   : 'unknown';
       if (this.proc === 'mongos') {
@@ -1872,6 +1879,12 @@ class TopologySnapshot {
          if (typeof prepare === 'function') {
             prepStarted = true;
             prepP = prepare(session, helloDoc, node);
+         }
+         // Snapshot commands share this client with the grant. init then
+         // reads the cache. Shell sessionSnapshot() stays synchronous.
+         if (helloDoc && Object.keys(helloDoc).length) {
+            try { await fetchSessionSnapshot(childDb, helloDoc); }
+            catch (_) { /* init takes the sync snapshot */ }
          }
          const keepShards = Array.isArray(node.shards) ? node.shards.slice() : [];
          node.init({ "connecting": false, "preserveInstance": true, "handle": childDb });
@@ -2827,6 +2840,84 @@ function sessionSnapshot(handle) {
       if (helloDoc && Object.keys(helloDoc).length) slot.helloDoc = helloDoc;
       ensureServerFloor(slot);
    }
+   return snap;
+}
+
+async function settleDriverCommand(promise) {
+   try {
+      return { "doc": await awaitPlain(promise) || {}, "error": null };
+   } catch (error) {
+      return { "doc": {}, error };
+   }
+}
+
+async function fetchSessionSnapshot(handle, helloDoc) {
+   /*
+    *  First snapshot from driver commands, using a hello already stored.
+    *  A mongod hello names the process, so listShards stays off this path.
+    *  hostInfo, buildInfo, getParameter, and getCmdLineOpts run together.
+    *  The next sessionSnapshot() is the cache. Shell sessionSnapshot(),
+    *  hostInfo(), and serverCmdLineOpts() stay synchronous.
+    *  An empty hello, or a buildInfo miss, returns null and leaves the
+    *  slot for the sync snapshot.
+    */
+   const slot = sessionSlot(handle);
+   if (slot.cached) return slot.cached;
+   const hello = (helloDoc && typeof helloDoc === 'object') ? helloDoc : (slot.helloDoc || {});
+   if (!hello || !Object.keys(hello).length) return null;
+   const isMongos = hello.msg === 'isdbgrid';
+   const isMongod = !isMongos && typeof hello.setName !== 'undefined';
+   if (!isMongos && !isMongod) return null;
+
+   const admin = databaseOf(handle).getSiblingDB('admin');
+   const jobs = {
+      "fcv": driverCommand(admin, { "getParameter": 1, "featureCompatibilityVersion": 1 }),
+      "build": driverCommand(admin, { "buildInfo": 1 }),
+      "host": driverCommand(admin, { "hostInfo": 1 })
+   };
+   if (isMongod) jobs.opts = driverCommand(admin, { "getCmdLineOpts": 1 });
+   else jobs.shards = driverCommand(admin, { "listShards": 1 });
+
+   const settled = {};
+   await Promise.all(Object.keys(jobs).map(async (key) => {
+      settled[key] = await settleDriverCommand(jobs[key]);
+   }));
+
+   const build = settled.build.doc;
+   const serverVerParsed = parseVer(build && build.version);
+   if (!serverVerParsed) return null;
+   const raw = settled.fcv.doc && settled.fcv.doc.featureCompatibilityVersion;
+   const versionStr = (typeof raw === 'string') ? raw : raw && raw.version;
+   const fcvParsed = parseVer(versionStr) || serverVerParsed;
+
+   let storageDbPath;
+   if (isMongod) {
+      const parsed = settled.opts.doc && settled.opts.doc.parsed;
+      const path = parsed && parsed.storage && parsed.storage.dbPath;
+      storageDbPath = (typeof path === 'string' && path) ? path : 'unknown';
+   }
+
+   const deployed = atlasDeployment(hello, settled.host.doc, settled.host.error, {});
+   const shardDocs = isMongos && Array.isArray(settled.shards.doc.shards)
+      ? settled.shards.doc.shards
+      : false;
+   const snap = {
+      "atlasPlatform": deployed.platform,
+      fcvParsed,
+      serverVerParsed,
+      "serverVerString": (build && build.version) || formatParsedVer(serverVerParsed),
+      "helloDoc": hello,
+      "sharded": isMongos,
+      "hostname": deployed.hostname,
+      "proc": isMongos ? 'mongos' : 'mongod',
+      "shardIds": Array.isArray(shardDocs) ? shardDocs.map(({ _id }) => _id) : null,
+      storageDbPath
+   };
+   slot.cached = snap;
+   slot.helloDoc = hello;
+   rememberServerVerParsed(serverVerParsed, slot);
+   rememberServerVerString(snap.serverVerString, slot);
+   ensureServerFloor(slot);
    return snap;
 }
 
