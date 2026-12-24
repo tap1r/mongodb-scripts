@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 /*
  *  Name: "dbstats.js"
- *  Version: "2.0.4"
+ *  Version: "2.0.5"
  *  Description: "DB storage stats uber script"
  *  Disclaimer: "https://raw.githubusercontent.com/tap1r/mongodb-scripts/master/DISCLAIMER.md"
  *  Authors: ["tap1r <luke.prochazka@gmail.com>"]
@@ -153,7 +153,7 @@
  */
 
 (() => {
-   const __script = { "name": "dbstats.js", "version": "2.0.4" };
+   const __script = { "name": "dbstats.js", "version": "2.0.5" };
    __dbstatsScriptStarted = Date.now();
    if (typeof __lib === 'undefined') {
       /*
@@ -1799,6 +1799,10 @@
       return resolveTopologyDepth(topologyOptions);
    }
 
+   function topologyDepthExpanded() {
+      return topologyDepth() === 'expanded';
+   }
+
    function isConfigSvrNode(node = {}) {
       return node.configsvr === true
          || (Array.isArray(node.shards) && node.shards.length === 1 && node.shards[0] === 'config');
@@ -1958,6 +1962,10 @@
       }
       return warnings;
    }
+
+   /*
+    *  Contract
+    */
 
    /*
     *  Contract
@@ -2207,6 +2215,151 @@
       };
    }
 
+   function isMongosNode(node = {}) {
+      return node.proc === 'mongos' || node.role === 'mongos';
+   }
+
+   function mongodStatsNodes(topology) {
+      return ((topology && topology.nodes) || []).filter(
+         node => node && node.stats && !isMongosNode(node)
+      );
+   }
+
+   function filesystemVolumeKey(node = {}) {
+      /*
+       *  Unique volume: host + db.stats() fsTotalSize. Dedicated storage per
+       *  host stays one key each. Co-located members on one disk collapse.
+       *  Strip :port — hostname may be hostInfo (bare) or serverStatus.host /
+       *  hello.me (host:port). Omit used bytes — sequential gathers drift.
+       */
+      const stats = node.stats || {};
+      const used = jsonNumber(stats.fsUsedSize);
+      const total = jsonNumber(stats.fsTotalSize);
+      if (used == null || total == null || !(total > 0)) return null;
+      const host = String(
+         hostNameFromHostPort(node.hostname)
+         || hostNameFromHostPort(node.instance)
+         || ''
+      ).trim().toLowerCase();
+      if (!host || host === 'unknown') return `instance:${node.instance}\0${total}`;
+      return `${host}\0${total}`;
+   }
+
+   function replicaGroupKey(node = {}, topology = {}) {
+      /*
+       *  One key per replica set. A shard id (or config) groups that set.
+       *  A plain replica set has no shard id; every member shares setName.
+       */
+      const shards = Array.isArray(node.shards)
+         ? node.shards.filter(id => id != null && String(id) !== '')
+         : [];
+      if (shards.length === 1) return `shard:${shards[0]}`;
+      if (node.configsvr) return 'shard:config';
+      const setName = topology.cluster && topology.cluster.setName;
+      return setName ? `set:${setName}` : 'set:replSet';
+   }
+
+   function roundedMean(values) {
+      const nums = values.filter(n => Number.isFinite(n));
+      if (!nums.length) return 0;
+      const sum = nums.reduce((a, b) => a + b, 0);
+      return Math.round(sum / nums.length);
+   }
+
+   function clusterObjectCount(nodes, topology) {
+      /*
+       *  Members of one replica set hold the same documents. Average those
+       *  counts and round. A sharded cluster sums the shard averages. CSRS
+       *  is its own set, added once.
+       */
+      const groups = new Map();
+      nodes.forEach(node => {
+         const key = replicaGroupKey(node, topology);
+         if (!groups.has(key)) groups.set(key, []);
+         const n = Number(node.stats && node.stats.objects);
+         if (Number.isFinite(n)) groups.get(key).push(n);
+      });
+      let total = 0;
+      groups.forEach(counts => { total += roundedMean(counts); });
+      return total;
+   }
+
+   function clusterConsumptionStats(topology) {
+      /*
+       *  Sum mongod dbPaths (shard replica copies, CSRS members). Skip mongos
+       *  so the router cluster-data aggregate is not added on top.
+       *  Filesystem used/capacity is unique host+fsTotalSize (shared disk
+       *  counted once). Size on disk still sums every dbPath.
+       *  Object count averages each replica set, then sums the sets.
+       */
+      const nodes = mongodStatsNodes(topology);
+      if (nodes.length < 2) return null;
+      const acc = {
+         "dataSize": 0,
+         "storageSize": 0,
+         "objects": 0,
+         "ncollections": 0,
+         "nviews": 0,
+         "namespaces": 0,
+         "nindexes": 0,
+         "totalIndexSize": 0,
+         "freeStorageSize": 0,
+         "totalIndexBytesReusable": 0,
+         "fsUsedSize": 0,
+         "fsTotalSize": 0,
+         "fsVolumeCount": 0,
+         "freeStorageComplete": true,
+         "totalIndexBytesReusableComplete": true,
+         "catalogCoverageComplete": true
+      };
+      let freeKnown = true, idxFreeKnown = true, fsKnown = true;
+      const seenVol = new Set();
+      nodes.forEach(node => {
+         const stats = node.stats;
+         acc.dataSize += +stats.dataSize || 0;
+         acc.storageSize += +stats.storageSize || 0;
+         acc.ncollections += countTotal(stats.ncollections);
+         acc.nviews += countTotal(stats.nviews);
+         acc.namespaces += countTotal(stats.namespaces);
+         acc.nindexes += countTotal(stats.nindexes);
+         acc.totalIndexSize += +stats.totalIndexSize || 0;
+         if (!freeStorageKnown(stats.freeStorageSize)) freeKnown = false;
+         else acc.freeStorageSize += +stats.freeStorageSize;
+         if (!freeStorageKnown(stats.totalIndexBytesReusable)) idxFreeKnown = false;
+         else acc.totalIndexBytesReusable += +stats.totalIndexBytesReusable;
+         if (stats.freeStorageComplete === false) acc.freeStorageComplete = false;
+         if (stats.totalIndexBytesReusableComplete === false) {
+            acc.totalIndexBytesReusableComplete = false;
+         }
+         if (stats.catalogCoverageComplete === false) acc.catalogCoverageComplete = false;
+         const key = filesystemVolumeKey(node);
+         if (key == null) fsKnown = false;
+         else if (!seenVol.has(key)) {
+            seenVol.add(key);
+            acc.fsUsedSize += jsonNumber(stats.fsUsedSize);
+            acc.fsTotalSize += jsonNumber(stats.fsTotalSize);
+         }
+      });
+      acc.objects = clusterObjectCount(nodes, topology);
+      acc.fsVolumeCount = seenVol.size;
+      if (!freeKnown) {
+         acc.freeStorageSize = null;
+         acc.freeStorageComplete = false;
+      }
+      if (!idxFreeKnown) {
+         acc.totalIndexBytesReusable = null;
+         acc.totalIndexBytesReusableComplete = false;
+      }
+      if (!fsKnown) {
+         acc.fsUsedSize = null;
+         acc.fsTotalSize = null;
+         acc.fsVolumeCount = 0;
+      }
+      acc.freeStorageSizeSource = freeKnown ? 'dbStats' : 'unknown';
+      acc.totalIndexBytesReusableSource = idxFreeKnown ? 'dbStats' : 'unknown';
+      return acc;
+   }
+
    function jsonTopology(topology) {
       if (!topology || typeof topology !== 'object') return null;
       const cluster = topology.cluster || {};
@@ -2394,7 +2547,7 @@
       const payload = {
          "ok": 1,
          "name": 'dbstats.js',
-         "version": '2.0.4',
+         "version": '2.0.5',
          "generatedAt": new Date(),
          "hostname": dbStats.hostname || null,
          "proc": dbStats.proc || null,
@@ -2442,88 +2595,120 @@
    /*
     *  Terminal printer
     */
-   function tableOut(dbStats = {}) {
-      /*
-       *  Print plain tabular report
-       */
-      if (printExpandedNodes(dbStats, printDatabaseTables)) return;
-      printCompactionLegend();
-      printDatabaseTables(dbStats);
-      printDbPath(dbStats);
+
+   /*
+    *  Terminal printer
+    */
+   function outputVerbosity() {
+      const v = String(outputOptions.verbosity || 'full').toLowerCase();
+      if (v === 'summary' || v === 'summaryidx' || v === 'compactonly') return v;
+      return 'full';
    }
 
-   function nsTableOut(dbStats = {}) {
+   function leafCompactionColumns() {
       /*
-       *  Print aggregated namespaces tabular report.
+       *  Compaction on collection/index/namespace rows (matches HTML).
+       *  compactOnly still filters which rows print.
        */
-      if (printExpandedNodes(dbStats, printNamespaceTables)) return;
-      printCompactionLegend();
-      printNamespaceTables(dbStats);
-      printDbPath(dbStats, { "summarizeIndexes": outputVerbosity() === 'summary' });
+      return true;
    }
 
-   function printDatabaseTables(dbStats = {}, { leadBlank = true } = {}) {
-      const verb = outputVerbosity();
-      if (verb === 'summary') {
-         projectDatabases(dbStats.databases || []).forEach(database => {
-            printDbHeader(database, { leadBlank });
-            leadBlank = true;
-            printDb(database);
-         });
-         return;
+   function dbTableCompactionColumns() {
+      /*
+       *  Database-header tables keep Compaction aligned with leaf rows.
+       *  dbPath totals always print it via columnHeaders() default.
+       */
+      return true;
+   }
+
+   function limitN() {
+      const n = Math.floor(+limitOptions.n);
+      return (Number.isFinite(n) && n > 0) ? n : 0;
+   }
+
+   function limitFloor(key) {
+      const v = +limitOptions[key];
+      return (Number.isFinite(v) && v > 0) ? v : 0;
+   }
+
+   function limitActive() {
+      if (limitN() > 0) return true;
+      return ['dataSize', 'storageSize', 'freeStorageSize', 'reuse', 'compression', 'objects']
+         .some(key => limitFloor(key) > 0);
+   }
+
+   function reclaimableBytes(o = {}, kind = 'collection') {
+      if (kind === 'db') {
+         const a = freeStorageKnown(o.freeStorageSize) ? +o.freeStorageSize : null;
+         const b = freeStorageKnown(o.totalIndexBytesReusable) ? +o.totalIndexBytesReusable : null;
+         if (a == null && b == null) return null;
+         return (a || 0) + (b || 0);
       }
-      projectCollectionsByDatabase(dbStats).forEach(({ database, collections }) => {
-         printDbHeader(database, { leadBlank });
-         leadBlank = true;
-         printCollHeader(collections.length);
-         collections.forEach(collection => {
-            printCollection(collection);
-            projectIndexes(collection).forEach(printIndex);
-         });
-         if (verb === 'full' && !limitActive()) {
-            const views = database.views || [];
-            printViewHeader(views.length);
-            views.forEach(({ name }) => printView(name));
+      return freeStorageKnown(o.freeStorageSize) ? +o.freeStorageSize : null;
+   }
+
+   function rowMeetsLimit(o = {}, kind = 'collection') {
+      const dataSize = limitFloor('dataSize');
+      const storageSize = limitFloor('storageSize');
+      const freeStorageSize = limitFloor('freeStorageSize');
+      let reuse = limitFloor('reuse');
+      const compression = limitFloor('compression');
+      const objects = limitFloor('objects');
+      if (kind === 'index') {
+         if (storageSize && !(+o.storageSize >= storageSize)) return false;
+         if (freeStorageSize) {
+            if (!freeStorageKnown(o.freeStorageSize) || !(+o.freeStorageSize >= freeStorageSize)) return false;
          }
-         printDb(database, { "header": true });
-      });
+         if (reuse) {
+            if (reuse > 1) reuse = reuse / 100;
+            const r = jsonReuse(o.freeStorageSize, o.storageSize);
+            if (r == null || !(r >= reuse)) return false;
+         }
+         return true;
+      }
+      if (dataSize && !(+o.dataSize >= dataSize)) return false;
+      if (storageSize && !(+o.storageSize >= storageSize)) return false;
+      if (freeStorageSize) {
+         const free = reclaimableBytes(o, kind);
+         if (free == null || !(free >= freeStorageSize)) return false;
+      }
+      if (reuse) {
+         if (reuse > 1) reuse = reuse / 100;
+         const r = jsonReuse(o.freeStorageSize, o.storageSize);
+         if (r == null || !(r >= reuse)) return false;
+      }
+      if (compression) {
+         const c = +o.compression;
+         if (!Number.isFinite(c) || !(c >= compression)) return false;
+      }
+      if (objects && !(+o.objects >= objects)) return false;
+      return true;
    }
 
-   function printNamespaceTables(dbStats = {}, { leadBlank = true } = {}) {
-      /*
-       *  Copy rows — do not mutate live collection objects.
-       */
-      const verb = outputVerbosity();
-      let namespaces = (dbStats.databases || []).flatMap(database =>
-         (database.collections || []).map(collection => ({
-            "namespace": database.name + '.' + collection.name,
-            "name": collection.name,
-            "dataSize": collection.dataSize,
-            "compression": collection.compression,
-            "compressor": collection.compressor,
-            "storageSize": collection.storageSize,
-            "freeStorageSize": collection.freeStorageSize,
-            "freeStorageComplete": collection.freeStorageComplete,
-            "objects": collection.objects,
-            "indexes": collection.indexes,
-            "allocUnit": collection.allocUnit,
-            "internalPageSize": collection.internalPageSize
-         }))
-      );
-      if (verb === 'compactonly') {
-         namespaces = namespaces.filter(collectionHasCompactable);
-      }
-      namespaces = namespaces.filter(ns => rowMeetsLimit(ns, 'collection'));
-      const ranked = (limitN() > 0)
-         ? stableSort(namespaces, printerRank('namespace')).slice(0, limitN())
-         : stableSort(namespaces, sortBy('namespace'));
+   function printerSortSpec(type) {
+      const o = sortOptions[type] || {};
+      const key = Object.keys(o).find(k => o[k] !== 0);
+      if (key) return { "key": key, "dir": o[key] === -1 ? -1 : 1 };
+      if (type === 'namespace') return printerSortSpec('collection');
+      return null;
+   }
 
-      printNSHeader(ranked.length, { leadBlank });
-      ranked.forEach(namespace => {
-         printNamespace(namespace);
-         if (verb === 'summary') return;
-         projectIndexes(namespace).forEach(printIndex);
-      });
+   function printerHasSort(type) {
+      const o = sortOptions[type] || {};
+      return Object.keys(o).some(key => o[key] !== 0);
+   }
+
+   function printerRank(type) {
+      if (type === 'namespace' && printerHasSort('namespace')) return sortBy('namespace');
+      if (type === 'namespace' && printerHasSort('collection')) return sortBy('collection');
+      if (printerHasSort(type)) return sortBy(type);
+      const compactType = (type === 'namespace') ? 'collection' : type;
+      const freeCmp = compareBy(o => reclaimableBytes(o, compactType), -1);
+      const compactCmp = compareBy(o => compactionSortKey(o, compactType), -1);
+      return (a, b) => {
+         const byFree = freeCmp(a, b);
+         return byFree ? byFree : compactCmp(a, b);
+      };
    }
 
    function indexIsCompactable(index = {}) {
@@ -2539,31 +2724,43 @@
       return jsonAction(collectionAction(collection)) != null;
    }
 
-   function printExpandedNodes(dbStats, printBody) {
-      /*
-       *  topology.depth expanded: one catalog table per materialized node.
-       */
-      const topology = dbStats.topology;
-      const nodes = (topology && topology.nodes) || [];
-      if (!topologyDepthExpanded()) return false;
-      if (!nodes.some(n => n && n.connecting !== true && n.stats)) return false;
-      const summarizeIndexes = printBody === printNamespaceTables && outputVerbosity() === 'summary';
-      printCompactionLegend();
-      nodes.forEach(node => {
-         if (!node || (!node.stats && !node.error)) return;
-         printNodeBanner(node);
-         if (!node.stats) return;
-         printBody(node.stats, { "leadBlank": false });
-         printDbPath(node.stats, { "hostLine": false, summarizeIndexes });
+   function projectIndexes(collection = {}) {
+      const verb = outputVerbosity();
+      let indexes = collection.indexes || [];
+      if (verb === 'compactonly') indexes = indexes.filter(indexIsCompactable);
+      return indexes.filter(index => rowMeetsLimit(index, 'index'));
+   }
+
+   function projectDatabases(databases = []) {
+      let dbs = databases.filter(database => rowMeetsLimit(database, 'db'));
+      if (limitN() > 0) dbs = stableSort(dbs, printerRank('db')).slice(0, limitN());
+      return dbs;
+   }
+
+   function projectCollectionsByDatabase(dbStats = {}) {
+      const verb = outputVerbosity();
+      const rows = [];
+      (dbStats.databases || []).forEach(database => {
+         let collections = database.collections || [];
+         if (verb === 'compactonly') collections = collections.filter(collectionHasCompactable);
+         collections.forEach(collection => rows.push({ database, collection }));
       });
-      if (nodes.length > 1) {
-         printRule('heavy');
-         printTopologyMembers(topology);
-         printClusterConsumption(topology);
-         printDirectShardNotes(dbStats);
-         printRule('heavy');
-      }
-      return true;
+      const filtered = rows.filter(row => rowMeetsLimit(row.collection, 'collection'));
+      const ranked = (limitN() > 0)
+         ? stableSort(filtered, (a, b) => printerRank('collection')(a.collection, b.collection)).slice(0, limitN())
+         : filtered;
+      const grouped = [];
+      const seen = new Map();
+      ranked.forEach(({ database, collection }) => {
+         let group = seen.get(database);
+         if (!group) {
+            group = { database, "collections": [] };
+            seen.set(database, group);
+            grouped.push(group);
+         }
+         group.collections.push(collection);
+      });
+      return grouped;
    }
 
    function formatUnit(metric) {
@@ -2720,126 +2917,6 @@
       printRule('light');
    }
 
-   function tallyActions(labels) {
-      const order = ['rebuild', 'compact', 'wait', 'resync'];
-      const counts = new Map();
-      (labels || []).forEach(label => {
-         const key = actionKey(label);
-         if (!order.includes(key)) return;
-         counts.set(key, (counts.get(key) || 0) + 1);
-      });
-      return order.filter(key => counts.has(key)).map(key => `${key} ×${counts.get(key)}`).join(' ');
-   }
-
-   function rollupAdvice(labels, { own = '', summarize = false } = {}) {
-      /*
-       *  An action on a rollup is only that row's own operation (dbPath resync).
-       *  Narrower work stays on the child rows. Summary, which hides those rows,
-       *  lists the targeted counts. Blank when the children are on the page.
-       *  ———— when every child is below its threshold.
-       */
-      if (isWorkAction(own)) return actionKey(own);
-      const works = (labels || []).map(actionKey).filter(isWorkAction);
-      if (!works.length) {
-         const keys = (labels || []).map(actionKey).filter(Boolean);
-         const ownKey = actionKey(own);
-         if (ownKey === 'N/A' && keys.every(key => key === 'N/A')) return 'N/A ';
-         if (keys.length && keys.every(key => key === 'N/A')) return 'N/A ';
-         return '———— ';
-      }
-      return summarize ? tallyActions(works) : '';
-   }
-
-   function summedQuiet(label) {
-      /*
-       *  topology.depth summary has db.stats() and no collection rows.
-       *  A summed compact or rebuild would widen the job. Leave the cell
-       *  blank. Quiet and unknown stay ———— or N/A.
-       */
-      return isWorkAction(label) ? '' : label;
-   }
-
-   function databaseAdvice(database = {}, summarize = false) {
-      const collections = database.collections || [];
-      const unmeasured = !collections.length && countTotal(database.ncollections) > 0;
-      if (unmeasured) {
-         return {
-            "nsAction": summedQuiet(formatCompaction('collection', database.storageSize, database.freeStorageSize, {
-               "incomplete": database.freeStorageComplete === false
-            })),
-            "idxAction": summedQuiet(formatCompaction('index', database.totalIndexSize, database.totalIndexBytesReusable, {
-               "incomplete": database.totalIndexBytesReusableComplete === false
-            }))
-         };
-      }
-      const collectionLabels = collections.map(collectionAction);
-      const indexLabels = collections.flatMap(collection => (collection.indexes || []).map(indexAction));
-      return {
-         "nsAction": rollupAdvice(collectionLabels, { summarize }),
-         "idxAction": rollupAdvice(indexLabels, { summarize })
-      };
-   }
-
-   function dbPathAdvice(dbStats = {}, { summarizeIndexes = false } = {}) {
-      const databases = dbStats.databases || [];
-      const own = formatCompaction('dbPath', dbStats.storageSize, dbStats.freeStorageSize, {
-         "incomplete": dbStats.freeStorageComplete === false
-      });
-      const unmeasured = databases.length > 0 && databases.every(database =>
-         !(database.collections || []).length && countTotal(database.ncollections) > 0
-      );
-      if (unmeasured) {
-         return {
-            "nsAction": rollupAdvice([], { own }),
-            "idxAction": summedQuiet(formatCompaction('index', dbStats.totalIndexSize, dbStats.totalIndexBytesReusable, {
-               "incomplete": dbStats.totalIndexBytesReusableComplete === false
-            }))
-         };
-      }
-      const collectionLabels = [];
-      const indexLabels = [];
-      databases.forEach(database => {
-         (database.collections || []).forEach(collection => {
-            collectionLabels.push(collectionAction(collection));
-            (collection.indexes || []).forEach(index => indexLabels.push(indexAction(index)));
-         });
-      });
-      return {
-         "nsAction": rollupAdvice(collectionLabels, { own, "summarize": false }),
-         "idxAction": rollupAdvice(indexLabels, { "summarize": summarizeIndexes })
-      };
-   }
-
-   function consumptionAdvice(stats = {}) {
-      /*
-       *  Total is not a resync target. Blank when this scope has targeted
-       *  work, including a dbPath resync already printed on All namespaces.
-       */
-      const path = dbPathAdvice(stats);
-      if (isWorkAction(path.nsAction) || isWorkAction(path.idxAction)) return '';
-      if (actionKey(path.nsAction) === '' || actionKey(path.idxAction) === '') return '';
-      const databases = stats.databases || [];
-      for (let i = 0; i < databases.length; i++) {
-         const row = databaseAdvice(databases[i], false);
-         if (isWorkAction(row.nsAction) || isWorkAction(row.idxAction)) return '';
-         if (actionKey(row.nsAction) === '' || actionKey(row.idxAction) === '') return '';
-      }
-      const labels = [];
-      databases.forEach(database => {
-         (database.collections || []).forEach(collection => {
-            labels.push(collectionAction(collection));
-            (collection.indexes || []).forEach(index => labels.push(indexAction(index)));
-         });
-      });
-      return rollupAdvice(labels, { "own": path.nsAction });
-   }
-
-   function clusterConsumptionAdvice(topology) {
-      const advice = mongodStatsNodes(topology).map(node => consumptionAdvice(node.stats || {}));
-      if (advice.some(label => actionKey(label) === '')) return '';
-      return rollupAdvice(advice);
-   }
-
    function formatRatio(metric) {
       /*
        *  Pretty format compression ratio. Non-finite (÷0 from StorageMetrics.compression) → N/A.
@@ -2990,6 +3067,126 @@
       }
       const obj = formatGroupedCount(objects).padStart(objectWidth);
       return `${formatUnit(dataSize).padStart(dataWidth)} ${formatCompressionCell(compression, compressor, dataSize)} ${formatStorageSize(storageSize, { stub, allocUnit }).padStart(sizeWidth)} ${formatFree(freeStorageSize, storageSize, { lowerBound })} ${obj}${compactBit}`;
+   }
+
+   function tallyActions(labels) {
+      const order = ['rebuild', 'compact', 'wait', 'resync'];
+      const counts = new Map();
+      (labels || []).forEach(label => {
+         const key = actionKey(label);
+         if (!order.includes(key)) return;
+         counts.set(key, (counts.get(key) || 0) + 1);
+      });
+      return order.filter(key => counts.has(key)).map(key => `${key} ×${counts.get(key)}`).join(' ');
+   }
+
+   function rollupAdvice(labels, { own = '', summarize = false } = {}) {
+      /*
+       *  An action on a rollup is only that row's own operation (dbPath resync).
+       *  Narrower work stays on the child rows. Summary, which hides those rows,
+       *  lists the targeted counts. Blank when the children are on the page.
+       *  ———— when every child is below its threshold.
+       */
+      if (isWorkAction(own)) return actionKey(own);
+      const works = (labels || []).map(actionKey).filter(isWorkAction);
+      if (!works.length) {
+         const keys = (labels || []).map(actionKey).filter(Boolean);
+         const ownKey = actionKey(own);
+         if (ownKey === 'N/A' && keys.every(key => key === 'N/A')) return 'N/A ';
+         if (keys.length && keys.every(key => key === 'N/A')) return 'N/A ';
+         return '———— ';
+      }
+      return summarize ? tallyActions(works) : '';
+   }
+
+   function summedQuiet(label) {
+      /*
+       *  topology.depth summary has db.stats() and no collection rows.
+       *  A summed compact or rebuild would widen the job. Leave the cell
+       *  blank. Quiet and unknown stay ———— or N/A.
+       */
+      return isWorkAction(label) ? '' : label;
+   }
+
+   function databaseAdvice(database = {}, summarize = false) {
+      const collections = database.collections || [];
+      const unmeasured = !collections.length && countTotal(database.ncollections) > 0;
+      if (unmeasured) {
+         return {
+            "nsAction": summedQuiet(formatCompaction('collection', database.storageSize, database.freeStorageSize, {
+               "incomplete": database.freeStorageComplete === false
+            })),
+            "idxAction": summedQuiet(formatCompaction('index', database.totalIndexSize, database.totalIndexBytesReusable, {
+               "incomplete": database.totalIndexBytesReusableComplete === false
+            }))
+         };
+      }
+      const collectionLabels = collections.map(collectionAction);
+      const indexLabels = collections.flatMap(collection => (collection.indexes || []).map(indexAction));
+      return {
+         "nsAction": rollupAdvice(collectionLabels, { summarize }),
+         "idxAction": rollupAdvice(indexLabels, { summarize })
+      };
+   }
+
+   function dbPathAdvice(dbStats = {}, { summarizeIndexes = false } = {}) {
+      const databases = dbStats.databases || [];
+      const own = formatCompaction('dbPath', dbStats.storageSize, dbStats.freeStorageSize, {
+         "incomplete": dbStats.freeStorageComplete === false
+      });
+      const unmeasured = databases.length > 0 && databases.every(database =>
+         !(database.collections || []).length && countTotal(database.ncollections) > 0
+      );
+      if (unmeasured) {
+         return {
+            "nsAction": rollupAdvice([], { own }),
+            "idxAction": summedQuiet(formatCompaction('index', dbStats.totalIndexSize, dbStats.totalIndexBytesReusable, {
+               "incomplete": dbStats.totalIndexBytesReusableComplete === false
+            }))
+         };
+      }
+      const collectionLabels = [];
+      const indexLabels = [];
+      databases.forEach(database => {
+         (database.collections || []).forEach(collection => {
+            collectionLabels.push(collectionAction(collection));
+            (collection.indexes || []).forEach(index => indexLabels.push(indexAction(index)));
+         });
+      });
+      return {
+         "nsAction": rollupAdvice(collectionLabels, { own, "summarize": false }),
+         "idxAction": rollupAdvice(indexLabels, { "summarize": summarizeIndexes })
+      };
+   }
+
+   function consumptionAdvice(stats = {}) {
+      /*
+       *  Total is not a resync target. Blank when this scope has targeted
+       *  work, including a dbPath resync already printed on All namespaces.
+       */
+      const path = dbPathAdvice(stats);
+      if (isWorkAction(path.nsAction) || isWorkAction(path.idxAction)) return '';
+      if (actionKey(path.nsAction) === '' || actionKey(path.idxAction) === '') return '';
+      const databases = stats.databases || [];
+      for (let i = 0; i < databases.length; i++) {
+         const row = databaseAdvice(databases[i], false);
+         if (isWorkAction(row.nsAction) || isWorkAction(row.idxAction)) return '';
+         if (actionKey(row.nsAction) === '' || actionKey(row.idxAction) === '') return '';
+      }
+      const labels = [];
+      databases.forEach(database => {
+         (database.collections || []).forEach(collection => {
+            labels.push(collectionAction(collection));
+            (collection.indexes || []).forEach(index => labels.push(indexAction(index)));
+         });
+      });
+      return rollupAdvice(labels, { "own": path.nsAction });
+   }
+
+   function clusterConsumptionAdvice(topology) {
+      const advice = mongodStatsNodes(topology).map(node => consumptionAdvice(node.stats || {}));
+      if (advice.some(label => actionKey(label) === '')) return '';
+      return rollupAdvice(advice);
    }
 
    function printRollupRows({
@@ -3180,161 +3377,6 @@
       });
    }
 
-   function topologyDepthExpanded() {
-      return topologyDepth() === 'expanded';
-   }
-
-   function outputVerbosity() {
-      const v = String(outputOptions.verbosity || 'full').toLowerCase();
-      if (v === 'summary' || v === 'summaryidx' || v === 'compactonly') return v;
-      return 'full';
-   }
-
-   function leafCompactionColumns() {
-      /*
-       *  Compaction on collection/index/namespace rows (matches HTML).
-       *  compactOnly still filters which rows print.
-       */
-      return true;
-   }
-
-   function dbTableCompactionColumns() {
-      /*
-       *  Database-header tables keep Compaction aligned with leaf rows.
-       *  dbPath totals always print it via columnHeaders() default.
-       */
-      return true;
-   }
-
-   function limitN() {
-      const n = Math.floor(+limitOptions.n);
-      return (Number.isFinite(n) && n > 0) ? n : 0;
-   }
-
-   function limitFloor(key) {
-      const v = +limitOptions[key];
-      return (Number.isFinite(v) && v > 0) ? v : 0;
-   }
-
-   function limitActive() {
-      if (limitN() > 0) return true;
-      return ['dataSize', 'storageSize', 'freeStorageSize', 'reuse', 'compression', 'objects']
-         .some(key => limitFloor(key) > 0);
-   }
-
-   function reclaimableBytes(o = {}, kind = 'collection') {
-      if (kind === 'db') {
-         const a = freeStorageKnown(o.freeStorageSize) ? +o.freeStorageSize : null;
-         const b = freeStorageKnown(o.totalIndexBytesReusable) ? +o.totalIndexBytesReusable : null;
-         if (a == null && b == null) return null;
-         return (a || 0) + (b || 0);
-      }
-      return freeStorageKnown(o.freeStorageSize) ? +o.freeStorageSize : null;
-   }
-
-   function rowMeetsLimit(o = {}, kind = 'collection') {
-      const dataSize = limitFloor('dataSize');
-      const storageSize = limitFloor('storageSize');
-      const freeStorageSize = limitFloor('freeStorageSize');
-      let reuse = limitFloor('reuse');
-      const compression = limitFloor('compression');
-      const objects = limitFloor('objects');
-      if (kind === 'index') {
-         if (storageSize && !(+o.storageSize >= storageSize)) return false;
-         if (freeStorageSize) {
-            if (!freeStorageKnown(o.freeStorageSize) || !(+o.freeStorageSize >= freeStorageSize)) return false;
-         }
-         if (reuse) {
-            if (reuse > 1) reuse = reuse / 100;
-            const r = jsonReuse(o.freeStorageSize, o.storageSize);
-            if (r == null || !(r >= reuse)) return false;
-         }
-         return true;
-      }
-      if (dataSize && !(+o.dataSize >= dataSize)) return false;
-      if (storageSize && !(+o.storageSize >= storageSize)) return false;
-      if (freeStorageSize) {
-         const free = reclaimableBytes(o, kind);
-         if (free == null || !(free >= freeStorageSize)) return false;
-      }
-      if (reuse) {
-         if (reuse > 1) reuse = reuse / 100;
-         const r = jsonReuse(o.freeStorageSize, o.storageSize);
-         if (r == null || !(r >= reuse)) return false;
-      }
-      if (compression) {
-         const c = +o.compression;
-         if (!Number.isFinite(c) || !(c >= compression)) return false;
-      }
-      if (objects && !(+o.objects >= objects)) return false;
-      return true;
-   }
-
-   function printerSortSpec(type) {
-      const o = sortOptions[type] || {};
-      const key = Object.keys(o).find(k => o[k] !== 0);
-      if (key) return { "key": key, "dir": o[key] === -1 ? -1 : 1 };
-      if (type === 'namespace') return printerSortSpec('collection');
-      return null;
-   }
-
-   function printerHasSort(type) {
-      const o = sortOptions[type] || {};
-      return Object.keys(o).some(key => o[key] !== 0);
-   }
-
-   function printerRank(type) {
-      if (type === 'namespace' && printerHasSort('namespace')) return sortBy('namespace');
-      if (type === 'namespace' && printerHasSort('collection')) return sortBy('collection');
-      if (printerHasSort(type)) return sortBy(type);
-      const compactType = (type === 'namespace') ? 'collection' : type;
-      const freeCmp = compareBy(o => reclaimableBytes(o, compactType), -1);
-      const compactCmp = compareBy(o => compactionSortKey(o, compactType), -1);
-      return (a, b) => {
-         const byFree = freeCmp(a, b);
-         return byFree ? byFree : compactCmp(a, b);
-      };
-   }
-
-   function projectIndexes(collection = {}) {
-      const verb = outputVerbosity();
-      let indexes = collection.indexes || [];
-      if (verb === 'compactonly') indexes = indexes.filter(indexIsCompactable);
-      return indexes.filter(index => rowMeetsLimit(index, 'index'));
-   }
-
-   function projectDatabases(databases = []) {
-      let dbs = databases.filter(database => rowMeetsLimit(database, 'db'));
-      if (limitN() > 0) dbs = stableSort(dbs, printerRank('db')).slice(0, limitN());
-      return dbs;
-   }
-
-   function projectCollectionsByDatabase(dbStats = {}) {
-      const verb = outputVerbosity();
-      const rows = [];
-      (dbStats.databases || []).forEach(database => {
-         let collections = database.collections || [];
-         if (verb === 'compactonly') collections = collections.filter(collectionHasCompactable);
-         collections.forEach(collection => rows.push({ database, collection }));
-      });
-      const filtered = rows.filter(row => rowMeetsLimit(row.collection, 'collection'));
-      const ranked = (limitN() > 0)
-         ? stableSort(filtered, (a, b) => printerRank('collection')(a.collection, b.collection)).slice(0, limitN())
-         : filtered;
-      const grouped = [];
-      const seen = new Map();
-      ranked.forEach(({ database, collection }) => {
-         let group = seen.get(database);
-         if (!group) {
-            group = { database, "collections": [] };
-            seen.set(database, group);
-            grouped.push(group);
-         }
-         group.collections.push(collection);
-      });
-      return grouped;
-   }
-
    function nodeDbPath(node) {
       if (node && node.stats && node.stats.dbPath) return node.stats.dbPath;
       return (node && node.dbPath) || '';
@@ -3404,16 +3446,6 @@
       console.log(`[bold][green]Node:[/] ${formatNodeIdentity(node)}`);
    }
 
-   function isMongosNode(node = {}) {
-      return node.proc === 'mongos' || node.role === 'mongos';
-   }
-
-   function mongodStatsNodes(topology) {
-      return ((topology && topology.nodes) || []).filter(
-         node => node && node.stats && !isMongosNode(node)
-      );
-   }
-
    function combinedStorageSize(stats = {}) {
       return (+stats.storageSize || 0) + (+stats.totalIndexSize || 0);
    }
@@ -3422,141 +3454,6 @@
       if (!freeStorageKnown(stats.freeStorageSize)
          || !freeStorageKnown(stats.totalIndexBytesReusable)) return null;
       return +stats.freeStorageSize + +stats.totalIndexBytesReusable;
-   }
-
-   function filesystemVolumeKey(node = {}) {
-      /*
-       *  Unique volume: host + db.stats() fsTotalSize. Dedicated storage per
-       *  host stays one key each. Co-located members on one disk collapse.
-       *  Strip :port — hostname may be hostInfo (bare) or serverStatus.host /
-       *  hello.me (host:port). Omit used bytes — sequential gathers drift.
-       */
-      const stats = node.stats || {};
-      const used = jsonNumber(stats.fsUsedSize);
-      const total = jsonNumber(stats.fsTotalSize);
-      if (used == null || total == null || !(total > 0)) return null;
-      const host = String(
-         hostNameFromHostPort(node.hostname)
-         || hostNameFromHostPort(node.instance)
-         || ''
-      ).trim().toLowerCase();
-      if (!host || host === 'unknown') return `instance:${node.instance}\0${total}`;
-      return `${host}\0${total}`;
-   }
-
-   function replicaGroupKey(node = {}, topology = {}) {
-      /*
-       *  One key per replica set. A shard id (or config) groups that set.
-       *  A plain replica set has no shard id; every member shares setName.
-       */
-      const shards = Array.isArray(node.shards)
-         ? node.shards.filter(id => id != null && String(id) !== '')
-         : [];
-      if (shards.length === 1) return `shard:${shards[0]}`;
-      if (node.configsvr) return 'shard:config';
-      const setName = topology.cluster && topology.cluster.setName;
-      return setName ? `set:${setName}` : 'set:replSet';
-   }
-
-   function roundedMean(values) {
-      const nums = values.filter(n => Number.isFinite(n));
-      if (!nums.length) return 0;
-      const sum = nums.reduce((a, b) => a + b, 0);
-      return Math.round(sum / nums.length);
-   }
-
-   function clusterObjectCount(nodes, topology) {
-      /*
-       *  Members of one replica set hold the same documents. Average those
-       *  counts and round. A sharded cluster sums the shard averages. CSRS
-       *  is its own set, added once.
-       */
-      const groups = new Map();
-      nodes.forEach(node => {
-         const key = replicaGroupKey(node, topology);
-         if (!groups.has(key)) groups.set(key, []);
-         const n = Number(node.stats && node.stats.objects);
-         if (Number.isFinite(n)) groups.get(key).push(n);
-      });
-      let total = 0;
-      groups.forEach(counts => { total += roundedMean(counts); });
-      return total;
-   }
-
-   function clusterConsumptionStats(topology) {
-      /*
-       *  Sum mongod dbPaths (shard replica copies, CSRS members). Skip mongos
-       *  so the router cluster-data aggregate is not added on top.
-       *  Filesystem used/capacity is unique host+fsTotalSize (shared disk
-       *  counted once). Size on disk still sums every dbPath.
-       *  Object count averages each replica set, then sums the sets.
-       */
-      const nodes = mongodStatsNodes(topology);
-      if (nodes.length < 2) return null;
-      const acc = {
-         "dataSize": 0,
-         "storageSize": 0,
-         "objects": 0,
-         "ncollections": 0,
-         "nviews": 0,
-         "namespaces": 0,
-         "nindexes": 0,
-         "totalIndexSize": 0,
-         "freeStorageSize": 0,
-         "totalIndexBytesReusable": 0,
-         "fsUsedSize": 0,
-         "fsTotalSize": 0,
-         "fsVolumeCount": 0,
-         "freeStorageComplete": true,
-         "totalIndexBytesReusableComplete": true,
-         "catalogCoverageComplete": true
-      };
-      let freeKnown = true, idxFreeKnown = true, fsKnown = true;
-      const seenVol = new Set();
-      nodes.forEach(node => {
-         const stats = node.stats;
-         acc.dataSize += +stats.dataSize || 0;
-         acc.storageSize += +stats.storageSize || 0;
-         acc.ncollections += countTotal(stats.ncollections);
-         acc.nviews += countTotal(stats.nviews);
-         acc.namespaces += countTotal(stats.namespaces);
-         acc.nindexes += countTotal(stats.nindexes);
-         acc.totalIndexSize += +stats.totalIndexSize || 0;
-         if (!freeStorageKnown(stats.freeStorageSize)) freeKnown = false;
-         else acc.freeStorageSize += +stats.freeStorageSize;
-         if (!freeStorageKnown(stats.totalIndexBytesReusable)) idxFreeKnown = false;
-         else acc.totalIndexBytesReusable += +stats.totalIndexBytesReusable;
-         if (stats.freeStorageComplete === false) acc.freeStorageComplete = false;
-         if (stats.totalIndexBytesReusableComplete === false) {
-            acc.totalIndexBytesReusableComplete = false;
-         }
-         if (stats.catalogCoverageComplete === false) acc.catalogCoverageComplete = false;
-         const key = filesystemVolumeKey(node);
-         if (key == null) fsKnown = false;
-         else if (!seenVol.has(key)) {
-            seenVol.add(key);
-            acc.fsUsedSize += jsonNumber(stats.fsUsedSize);
-            acc.fsTotalSize += jsonNumber(stats.fsTotalSize);
-         }
-      });
-      acc.objects = clusterObjectCount(nodes, topology);
-      acc.fsVolumeCount = seenVol.size;
-      if (!freeKnown) {
-         acc.freeStorageSize = null;
-         acc.freeStorageComplete = false;
-      }
-      if (!idxFreeKnown) {
-         acc.totalIndexBytesReusable = null;
-         acc.totalIndexBytesReusableComplete = false;
-      }
-      if (!fsKnown) {
-         acc.fsUsedSize = null;
-         acc.fsTotalSize = null;
-         acc.fsVolumeCount = 0;
-      }
-      acc.freeStorageSizeSource = freeKnown ? 'dbStats' : 'unknown';
-      acc.totalIndexBytesReusableSource = idxFreeKnown ? 'dbStats' : 'unknown';
-      return acc;
    }
 
    function printTotalConsumption(stats = {}, label = 'Total', compaction, { header = false } = {}) {
@@ -3642,6 +3539,70 @@
       return true;
    }
 
+   function printDatabaseTables(dbStats = {}, { leadBlank = true } = {}) {
+      const verb = outputVerbosity();
+      if (verb === 'summary') {
+         projectDatabases(dbStats.databases || []).forEach(database => {
+            printDbHeader(database, { leadBlank });
+            leadBlank = true;
+            printDb(database);
+         });
+         return;
+      }
+      projectCollectionsByDatabase(dbStats).forEach(({ database, collections }) => {
+         printDbHeader(database, { leadBlank });
+         leadBlank = true;
+         printCollHeader(collections.length);
+         collections.forEach(collection => {
+            printCollection(collection);
+            projectIndexes(collection).forEach(printIndex);
+         });
+         if (verb === 'full' && !limitActive()) {
+            const views = database.views || [];
+            printViewHeader(views.length);
+            views.forEach(({ name }) => printView(name));
+         }
+         printDb(database, { "header": true });
+      });
+   }
+
+   function printNamespaceTables(dbStats = {}, { leadBlank = true } = {}) {
+      /*
+       *  Copy rows — do not mutate live collection objects.
+       */
+      const verb = outputVerbosity();
+      let namespaces = (dbStats.databases || []).flatMap(database =>
+         (database.collections || []).map(collection => ({
+            "namespace": database.name + '.' + collection.name,
+            "name": collection.name,
+            "dataSize": collection.dataSize,
+            "compression": collection.compression,
+            "compressor": collection.compressor,
+            "storageSize": collection.storageSize,
+            "freeStorageSize": collection.freeStorageSize,
+            "freeStorageComplete": collection.freeStorageComplete,
+            "objects": collection.objects,
+            "indexes": collection.indexes,
+            "allocUnit": collection.allocUnit,
+            "internalPageSize": collection.internalPageSize
+         }))
+      );
+      if (verb === 'compactonly') {
+         namespaces = namespaces.filter(collectionHasCompactable);
+      }
+      namespaces = namespaces.filter(ns => rowMeetsLimit(ns, 'collection'));
+      const ranked = (limitN() > 0)
+         ? stableSort(namespaces, printerRank('namespace')).slice(0, limitN())
+         : stableSort(namespaces, sortBy('namespace'));
+
+      printNSHeader(ranked.length, { leadBlank });
+      ranked.forEach(namespace => {
+         printNamespace(namespace);
+         if (verb === 'summary') return;
+         projectIndexes(namespace).forEach(printIndex);
+      });
+   }
+
    function printDbPath(dbStats = {}, { hostLine = true, summarizeIndexes = false } = {}) {
       const {
          dbPath, shards = [], proc, hostname, compression, dataSize, storageSize, freeStorageSize, objects, namespaces, nindexes, totalIndexSize, totalIndexBytesReusable,
@@ -3689,6 +3650,33 @@
       return;
    }
 
+   function printExpandedNodes(dbStats, printBody) {
+      /*
+       *  topology.depth expanded: one catalog table per materialized node.
+       */
+      const topology = dbStats.topology;
+      const nodes = (topology && topology.nodes) || [];
+      if (!topologyDepthExpanded()) return false;
+      if (!nodes.some(n => n && n.connecting !== true && n.stats)) return false;
+      const summarizeIndexes = printBody === printNamespaceTables && outputVerbosity() === 'summary';
+      printCompactionLegend();
+      nodes.forEach(node => {
+         if (!node || (!node.stats && !node.error)) return;
+         printNodeBanner(node);
+         if (!node.stats) return;
+         printBody(node.stats, { "leadBlank": false });
+         printDbPath(node.stats, { "hostLine": false, summarizeIndexes });
+      });
+      if (nodes.length > 1) {
+         printRule('heavy');
+         printTopologyMembers(topology);
+         printClusterConsumption(topology);
+         printDirectShardNotes(dbStats);
+         printRule('heavy');
+      }
+      return true;
+   }
+
    function printGatherProfile(profile = {}) {
       /*
        *  Tabular/nsTable footer for output.profile. JSON/html carry the same
@@ -3722,6 +3710,30 @@
       printDist('dbStats dist', profile.dbStats, 'db');
       printDist('collStats dist', profile.collStats, 'ns');
       console.log('');
+   }
+
+   /*
+    *  HTML
+    */
+
+   function tableOut(dbStats = {}) {
+      /*
+       *  Print plain tabular report
+       */
+      if (printExpandedNodes(dbStats, printDatabaseTables)) return;
+      printCompactionLegend();
+      printDatabaseTables(dbStats);
+      printDbPath(dbStats);
+   }
+
+   function nsTableOut(dbStats = {}) {
+      /*
+       *  Print aggregated namespaces tabular report.
+       */
+      if (printExpandedNodes(dbStats, printNamespaceTables)) return;
+      printCompactionLegend();
+      printNamespaceTables(dbStats);
+      printDbPath(dbStats, { "summarizeIndexes": outputVerbosity() === 'summary' });
    }
 
    /*
