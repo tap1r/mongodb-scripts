@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 /*
  *  Name: "dbstats.js"
- *  Version: "2.0.6"
+ *  Version: "2.0.7"
  *  Description: "DB storage stats uber script"
  *  Disclaimer: "https://raw.githubusercontent.com/tap1r/mongodb-scripts/master/DISCLAIMER.md"
  *  Authors: ["tap1r <luke.prochazka@gmail.com>"]
@@ -153,7 +153,7 @@
  */
 
 (() => {
-   const __script = { "name": "dbstats.js", "version": "2.0.6" };
+   const __script = { "name": "dbstats.js", "version": "2.0.7" };
    __dbstatsScriptStarted = Date.now();
    if (typeof __lib === 'undefined') {
       /*
@@ -1595,16 +1595,6 @@
       tagDbStatsFree(database);
    }
 
-   function rollupDatabaseFree(database) {
-      rollupDatabase(database);
-   }
-
-   function applyFreeStorageRollup(dbPath) {
-      (dbPath.databases || []).forEach(rollupDatabase);
-      rollupDbPath(dbPath, dbPath.databases || []);
-      return rollupDbPathFree(dbPath);
-   }
-
    function rollupDbPathFree(dbPath) {
       /*
        *  db.stats() wins when it is a real measurement (dedicated / self-managed).
@@ -2543,7 +2533,7 @@
       const payload = {
          "ok": 1,
          "name": 'dbstats.js',
-         "version": '2.0.6',
+         "version": '2.0.7',
          "generatedAt": new Date(),
          "hostname": dbStats.hostname || null,
          "proc": dbStats.proc || null,
@@ -2983,21 +2973,6 @@
       const w = visibleWidth(str);
       if (w >= width) return str;
       return str + String(fill).repeat(width - w);
-   }
-
-   function truncateLabel(label, maxLen, cutWidth) {
-      label = (label == null) ? '' : String(label);
-      if (visibleWidth(label) <= maxLen) return label;
-      const cut = (cutWidth != null) ? cutWidth : Math.max(0, maxLen - 1);
-      let out = '';
-      let w = 0;
-      for (const ch of label) {
-         const cw = codePointWidth(ch.codePointAt(0));
-         if (w + cw > cut) break;
-         out += ch;
-         w += cw;
-      }
-      return `${out}~`;
    }
 
    function formatCompressionCell(compression, compressor, dataSize) {
