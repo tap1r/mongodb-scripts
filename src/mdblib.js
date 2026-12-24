@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 /*
  *  Name: "mdblib.js"
- *  Version: "2.12.2"
+ *  Version: "2.12.3"
  *  Description: mongosh shell helper library
  *  Disclaimer: https://raw.githubusercontent.com/tap1r/mongodb-scripts/master/DISCLAIMER.md
  *  Authors: ["tap1r <luke.prochazka@gmail.com>"]
@@ -12,6 +12,12 @@
  *  This file is mongosh-only. TopologySnapshot.fromSession() lists cluster
  *  identity; materializeNodes({ depth }) gathers remotes via child Mongo()
  *  (no load of discovery.js). resolveOptions overlays JSONC then --eval.
+ *  2.12.3: materializeNodes takes prepare and finish. Both run on
+ *  the one child session. prepare runs before the gather, and
+ *  finish runs before close. A driver hello is stored so init
+ *  does not probe again. fetchDbNames is the driver listDatabases.
+ *  fetchIndexSpecs is the driver listIndexes. Shell hello(),
+ *  getDBNames, and getIndexes stay synchronous.
  *  2.12.2: DbPathStats.openCollStats accepts a database as soon as its
  *  names exist. offer() adds that database. drain() waits until the
  *  queue is closed. materialize() offers every database, then drains.
@@ -72,7 +78,7 @@
 if (typeof __lib === 'undefined') (
    __lib = {
       "name": "mdblib.js",
-      "version": "2.12.2"
+      "version": "2.12.3"
    });
 
 /*  Notes:
@@ -1778,7 +1784,7 @@ class TopologySnapshot {
       this.nodes = out;
       return this;
    }
-   async materializeNodes({ depth, replica, sharded, gather, onProgress, poolSize } = {}) {
+   async materializeNodes({ depth, replica, sharded, gather, onProgress, poolSize, prepare, finish } = {}) {
       /*
        *  Connect to advertised remotes and run gather(node, { depth, session })
        *  on each child. session is mdblib.for(childDb). The children run
@@ -1822,11 +1828,19 @@ class TopologySnapshot {
          if (typeof onProgress === 'function') {
             onProgress({ node, "index": i, "total": targets.length, depth });
          }
-         await this.connectAndGather(node, { parent, gather, depth, "poolSize": childPool, gate });
+         await this.connectAndGather(node, {
+            parent, gather, depth, "poolSize": childPool, gate, prepare, finish
+         });
       });
       return this;
    }
-   async connectAndGather(node, { parent, gather, depth, poolSize, gate } = {}) {
+   async connectAndGather(node, { parent, gather, depth, poolSize, gate, prepare, finish } = {}) {
+      /*
+       *  One child client. prepare runs on that session before gather, and
+       *  finish runs on it before close. new Mongo() still returns on this
+       *  turn. The hello probe is a driver command. Shell hello() stays the
+       *  helper. Never send topologyVersion or maxAwaitTimeMS.
+       */
       const host = node && node.instance;
       if (!host || host === 'sharded' || host === 'serverless' || host === 'sharedTier') {
          const message = 'no child host';
@@ -1834,7 +1848,13 @@ class TopologySnapshot {
          this.errors.push({ "step": "connect", "instance": host || null, "message": message });
          return node;
       }
+      await Promise.resolve();
       let mongo;
+      let session;
+      let helloDoc = {};
+      let prepP;
+      let prepState;
+      let prepStarted = false;
       try {
          mongo = openChildMongo(childMongoUri(host, {
             parent,
@@ -1842,12 +1862,20 @@ class TopologySnapshot {
          }));
          const childDb = mongo.getDB(db.getName());
          clearSessionFor(childDb);
-         const session = mdblib.for(childDb);
+         session = mdblib.for(childDb);
+         try {
+            helloDoc = await awaitPlain(driverCommand(childDb.getSiblingDB('admin'), { "hello": 1 })) || {};
+            rememberHelloDoc(helloDoc, sessionSlot(childDb));
+         } catch (_) {
+            helloDoc = {};
+         }
+         if (typeof prepare === 'function') {
+            prepStarted = true;
+            prepP = prepare(session, helloDoc, node);
+         }
          const keepShards = Array.isArray(node.shards) ? node.shards.slice() : [];
          node.init({ "connecting": false, "preserveInstance": true, "handle": childDb });
          if (keepShards.length && node.proc !== 'mongos') node.shards = keepShards;
-         let helloDoc = {};
-         try { helloDoc = session.hello() || {}; } catch (_) { helloDoc = {}; }
          if (node.proc === 'mongos') node.role = 'mongos';
          else if (helloDoc.isWritablePrimary) node.role = 'PRIMARY';
          else if (helloDoc.secondary) node.role = 'SECONDARY';
@@ -1855,6 +1883,7 @@ class TopologySnapshot {
          if (node.configsvr && (!Array.isArray(node.shards) || !node.shards.length)) {
             node.shards = ['config'];
          }
+         if (prepP) prepState = await prepP;
          node.stats = await gather(node, { depth, session, gate });
          node.error = null;
       } catch (e) {
@@ -1867,6 +1896,17 @@ class TopologySnapshot {
             "message": message
          });
       } finally {
+         if (!prepStarted && typeof prepare === 'function') {
+            // Connect failed before prepare. The caller can release a barrier.
+            try { prepState = await prepare(null, helloDoc, node); }
+            catch (_) { prepState = null; }
+         }
+         if (session && prepP && prepState === undefined) {
+            try { prepState = await prepP; } catch (_) { prepState = null; }
+         }
+         if (session && typeof finish === 'function') {
+            try { await finish(session, helloDoc, node, prepState); } catch (_) { /* caller records it */ }
+         }
          closeChildMongo(mongo);
       }
       return node;
@@ -2200,45 +2240,62 @@ function isSharded() {
    return isShardedOn(null);
 }
 
+function listDatabasesRequest(handle, dbFilter = /^.+/) {
+   /*
+    *  Shared listDatabases command. Atlas shared/serverless reject
+    *  listDatabases.filter, so the regex still applies on the reply.
+    */
+   const target = databaseOf(handle);
+   const atlasHide = hidesDbStatsFreeStorage(target);
+   const command = {
+      "listDatabases": 1,
+      "nameOnly": true,
+      "authorizedDatabases": !atlasHide
+   };
+   const filterRegex = new RegExp(dbFilter, 'i');
+   const restricted = atlasHide ? ['admin', 'config', 'local'] : [];
+   if (!atlasHide) command.filter = { "name": filterRegex };
+   if (fCVOn(target, 4.4)) {
+      command.comment = `list databases with ${__lib.name} v${__lib.version}`;
+   }
+   return { target, command, filterRegex, restricted };
+}
+
+function databaseNamesFromReply(dbs, filterRegex, restricted) {
+   const rows = (dbs && Array.isArray(dbs.databases)) ? dbs.databases : [];
+   return rows.map(({ name }) => name)
+      .filter(namespace => !restricted.includes(namespace))
+      .filter(namespace => filterRegex.test(namespace));
+}
+
 function getDBNames(dbFilter = /^.+/, handle) {
    /*
     *  getDBNames substitute for Mongo.getDBNames()
     *  Compass privilege-inferred admin/config/local ghosts are TABLED.
     *  No Database argument uses the shell client. A Database argument
     *  lists that client. for(handle).databases closes over it.
+    *  This helper stays synchronous. fetchDbNames is the driver command.
     */
-   const target = databaseOf(handle);
-   const atlasHide = hidesDbStatsFreeStorage(target);
-   let command = {
-      "listDatabases": 1,
-      "nameOnly": true,
-      "authorizedDatabases": !atlasHide
-   };
-   const options = {
-      "readPreference": commandReadPreference(handle)
-   };
-   const filterOptions = 'i';
-   const filterRegex = new RegExp(dbFilter, filterOptions);
-   const filter = { "name": filterRegex };
-   const restrictedNamespaces = atlasHide ? ['admin', 'config', 'local'] : [];
-   const comment = `list databases with ${__lib.name} v${__lib.version}`;
-   if (!atlasHide) {
-      // Atlas shared/serverless reject listDatabases.filter; client-side regex still applies.
-      command.filter = filter;
-   }
-   if (fCVOn(target, 4.4)) {
-      // ignoring comment on unsupported versions
-      command.comment = comment;
-   }
-   const admin = target.getSiblingDB('admin');
+   const req = listDatabasesRequest(handle, dbFilter);
+   const admin = req.target.getSiblingDB('admin');
+   const options = { "readPreference": commandReadPreference(handle) };
    const dbs = shellVer(2.0)
-      ? admin.runCommand(command, options)
-      : admin.runCommand(command);
+      ? admin.runCommand(req.command, options)
+      : admin.runCommand(req.command);
+   return databaseNamesFromReply(dbs, req.filterRegex, req.restricted);
+}
 
-   return dbs.databases.map(({ name }) => name)
-      .filter(namespace => !restrictedNamespaces.includes(namespace))
-      .filter(namespace => filterRegex.test(namespace));
-};
+async function fetchDbNames(dbFilter = /^.+/, handle) {
+   /*
+    *  Async listDatabases. driver command() so a pool overlaps it.
+    *  Same names as getDBNames. A direct connection stays on that member.
+    *  Any other client uses primary, matching driverCommand.
+    */
+   const req = listDatabasesRequest(handle, dbFilter);
+   const admin = req.target.getSiblingDB('admin');
+   const dbs = await awaitPlain(driverCommand(admin, req.command));
+   return databaseNamesFromReply(dbs, req.filterRegex, req.restricted);
+}
 
 /*
  *  System collection-name policy (shared by dbstats filter.system, catalog builders)
@@ -3560,6 +3617,23 @@ async function fetchDbStats(dbName, handle) {
    } catch (e) {
       return dbStatsErrorStub(name, e);
    }
+}
+
+async function fetchIndexSpecs(handle, collName) {
+   /*
+    *  Async listIndexes. Driver toArray() so the fallback overlaps.
+    *  Shell getIndexes stays synchronous. No multikey flag on this path.
+    *  handle is the Database that owns the collection.
+    */
+   const target = databaseOf(handle);
+   const client = driverMongoClient(target);
+   if (client && typeof client.db === 'function') {
+      const cursor = client.db(target.getName()).collection(String(collName)).listIndexes();
+      return drainAggCursor(cursor);
+   }
+   let raw = target.getCollection(String(collName)).getIndexes();
+   if (raw && typeof raw.then === 'function') raw = await raw;
+   return Array.isArray(raw) ? raw : [];
 }
 
 async function fetchCollectionInfos(dbName, filter = {}, options, handle) {
