@@ -2,7 +2,7 @@
 (async() => {
    /*
     *  Name: "niceDeleteMany.js"
-    *  Version: "1.1.1"
+    *  Version: "1.1.2"
     *  Description: "nice concurrent/batch deleteMany() technique with admission control"
     *  Disclaimer: "https://raw.githubusercontent.com/tap1r/mongodb-scripts/master/DISCLAIMER.md"
     *  Authors: ["tap1r <luke.prochazka@gmail.com>"]
@@ -91,7 +91,7 @@
     *  End user defined options
     */
 
-   const __script = { "name": "niceDeleteMany.js", "version": "1.1.1" };
+   const __script = { "name": "niceDeleteMany.js", "version": "1.1.2" };
    let vitals = {};
    let vitalsSampling = false;
    let startupLogDone = false; // after writeConsole of the startup banner; attach WARN is banner-only until then
