@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 /*
  *  Name: "dbstats.js"
- *  Version: "2.0.5"
+ *  Version: "2.0.6"
  *  Description: "DB storage stats uber script"
  *  Disclaimer: "https://raw.githubusercontent.com/tap1r/mongodb-scripts/master/DISCLAIMER.md"
  *  Authors: ["tap1r <luke.prochazka@gmail.com>"]
@@ -153,7 +153,7 @@
  */
 
 (() => {
-   const __script = { "name": "dbstats.js", "version": "2.0.5" };
+   const __script = { "name": "dbstats.js", "version": "2.0.6" };
    __dbstatsScriptStarted = Date.now();
    if (typeof __lib === 'undefined') {
       /*
@@ -1966,10 +1966,6 @@
    /*
     *  Contract
     */
-
-   /*
-    *  Contract
-    */
    function freeStorageKnown(bytes) {
       return bytes != null && !Number.isNaN(+bytes);
    }
@@ -2547,7 +2543,7 @@
       const payload = {
          "ok": 1,
          "name": 'dbstats.js',
-         "version": '2.0.5',
+         "version": '2.0.6',
          "generatedAt": new Date(),
          "hostname": dbStats.hostname || null,
          "proc": dbStats.proc || null,
@@ -2591,10 +2587,6 @@
          .replace(/\u2028/g, '\\u2028')
          .replace(/\u2029/g, '\\u2029');
    }
-
-   /*
-    *  Terminal printer
-    */
 
    /*
     *  Terminal printer
@@ -3711,10 +3703,6 @@
       printDist('collStats dist', profile.collStats, 'ns');
       console.log('');
    }
-
-   /*
-    *  HTML
-    */
 
    function tableOut(dbStats = {}) {
       /*
