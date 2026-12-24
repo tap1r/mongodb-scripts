@@ -91,17 +91,17 @@ No further dual-shell feature work on the archived line. Operators who still hav
 | `schema-sampler.js` | 0.2.16 | **0.4.2** |
 | `sleepy.js` | 0.2.6 | **0.2.7** |
 | `docSizes.js` | 0.1.34 | **0.1.36** |
-| `niceDeleteMany.js` | 0.4.11 | **1.1.1** |
+| `niceDeleteMany.js` | 0.4.11 | **1.1.2** |
 | `congestionMonitor.js` | 0.2.13 | **0.5.1** |
 | `onlineDefrag.js` | 0.1.4 | **1.8.0** |
 | `indexCacheUtil.js` | 0.1.5 | **1.3.0** |
 | `killAgedSessions.js` | 0.2.2 | **0.2.3** |
-| `ctxDemo.js` | 0.1.0 | **0.2.14** |
+| `ctxDemo.js` | 0.1.0 | **0.2.15** |
 | `schema-import.js` | 0.1.8 | **0.2.2** |
 | `discovery.js` | 0.2.1 | **0.6.0** |
 | `memberHello.js` | — | **0.1.0** |
 | `explainHisto.js` | 0.1.4 | **0.1.5** |
-| `rtt.js` | 0.3.0 | **0.3.3** |
+| `rtt.js` | 0.3.0 | **0.3.4** |
 | `compact.js` | 0.2.15 | **removed** (archive only) |
 | `batchUpdater.js` | 0.1.6 | **removed** (archive only) |
 
@@ -460,7 +460,9 @@ Remaining mongosh-line work (do not block the archive): none.
 
 ### `niceDeleteMany.js`
 
-**Live: v1.1.1.** **Archive: v0.4.11.** `--eval` must use `var`. Do not declare `dbName`/`collName`/`filter` in-file. Do not top-level-await. Do not restore `Mongo.setReadPref`. Header tags this file as requiring this roadmap. Shared AIMD (`maxInFlight` MD/AI) for WT and paceMaker; WT FSM vs pace delay stay separate gates. `hasUserHint` / `hasUserCollation` collapsed to `hasNonEmptyDoc`. Policy A is `POLICY_A_STEPS` (C2–C3 user hint, C3nat hinted natural, C3scan hinted `_id`, C4/C7 unhinted planner then Policy B, C5 natural, C6 `_id` scan). MongoDB 9.0 supported as of 1.0.1: the script walk/delete path is not dotted-path-null-sensitive; user filters follow the server matcher (9.0.2 factory default of `internalQueryLegacyDottedPathNullSemantics` is pre-9). Do not re-propose a filter/curation refactor for that matcher.
+**Live: v1.1.2.** **Archive: v0.4.11.** `--eval` must use `var`. Do not declare `dbName`/`collName`/`filter` in-file. Do not top-level-await. Do not restore `Mongo.setReadPref`. Header tags this file as requiring this roadmap. Shared AIMD (`maxInFlight` MD/AI) for WT and paceMaker; WT FSM vs pace delay stay separate gates. `hasUserHint` / `hasUserCollation` collapsed to `hasNonEmptyDoc`. Policy A is `POLICY_A_STEPS` (C2–C3 user hint, C3nat hinted natural, C3scan hinted `_id`, C4/C7 unhinted planner then Policy B, C5 natural, C6 `_id` scan). MongoDB 9.0 supported as of 1.0.1: the script walk/delete path is not dotted-path-null-sensitive; user filters follow the server matcher (9.0.2 factory default of `internalQueryLegacyDottedPathNullSemantics` is pre-9). Do not re-propose a filter/curation refactor for that matcher.
+
+**Shipped in 1.1.2:** the `ReadPreference` constructor comes from mdblib `driverMongoClient`. Per-command read preference stays on shell `runCommand`. ANSI tags, URI helpers, and the serverStatus generator stay in this file.
 
 **Shipped in 1.1.1:** the live cursor is a hinted find (`getIdsByIndexScan`) with `readOnce`. Buckets are assembled in the client. Modes are `ordered` (sort plus the pinned index), `natural` (no sort, one selective index scan), and `scan` (hinted `{_id:1}`). Policy A explains that find and pins the single explained `keyPattern`. Shards that disagree, or two `IXSCAN` keyPatterns in one plan, are not pinned. C1 is gone: a find with no `SORT` does not need spill, so Atlas M0/Flex can take the ordered or natural find and only omit `noCursorTimeout`. Code 292 before the first bucket continues as the `_id` walk. The 1.1.0 window pipelines are not opened.
 
@@ -805,13 +807,15 @@ Remaining mongosh-line work (do not block the archive): none.
 
 ### `rtt.js`
 
-**Live: v0.3.3.** **Legacy archive line: v0.3.0** (mongosh-only; still the demarked snapshot for the whole-tree freeze — see [Legacy mongo shell retirement](#legacy-mongo-shell-retirement) §1). Do not top-level-await. TODOs stay TBA on the mongosh line. Client options come from mdblib `driverMongoClient`. The topology read stays `initialServiceProvider.getTopologyDescription()`.
+**Live: v0.3.4.** **Legacy archive line: v0.3.0** (mongosh-only; still the demarked snapshot for the whole-tree freeze — see [Legacy mongo shell retirement](#legacy-mongo-shell-retirement) §1). Do not top-level-await. TODOs stay TBA on the mongosh line. Client options come from mdblib `driverMongoClient`. The topology read stays `initialServiceProvider.getTopologyDescription()`.
 
 **0.3.1:** the mongos child URI percent-encodes the driver username and password. Those values are plaintext. `@`, `:`, or `/` in the password no longer splits the URI. A null password is omitted rather than written as the word `null`.
 
 **0.3.2:** when `config.mongos` has an advisory FQDN, the port is the last colon field of `_id`. That is `27017` for both `host:27017` and `[2001:db8::1]:27017`.
 
 **0.3.3:** that port is `$last` of the `_id` split. On 4.4 this is the array operator, an alias of `$arrayElemAt` index `-1`.
+
+**0.3.4:** client options come from mdblib `driverMongoClient`. The topology read stays `initialServiceProvider.getTopologyDescription()`.
 
 **NODE-7859** ([RTTPinger never reschedules after a failed ping](https://jira.mongodb.org/browse/NODE-7859), Node driver SDAM, open, affects 7.6.0; duplicated by closed NODE-7985): the printed `roundTripTime` is `ServerDescription.roundTripTime`, the driver's average of heartbeat samples. On a streaming monitor (MongoDB 4.4+, the default) each successful hello records `RTTPinger.latestRtt`. A rejected `connect()` or hello destroys that dedicated connection and returns without `measureAndReschedule`, so sampling stops. `latestRtt` stays at the last good value, later heartbeats keep recording it, and the average stays there until the application restarts. A failed attempt is not itself a sample. Poll mode (`serverMonitoringMode=poll`, or a server with no `topologyVersion`) times the hello on the monitor connection and does not use the pinger. `latency.js` times its own `ping`. `modifiedCountDocumentsByKey.js` times its own counts. `connStats.js` classifies the RTT socket (`client.purpose` `"rtt"`, DRIVERS-3027) and does not read this number. Do not treat a stuck `rtt.js` line as a live measurement while NODE-7859 is open. No script change until the driver reschedules on both failure paths.
 
@@ -839,7 +843,9 @@ Remaining mongosh-line work (do not block the archive): none.
 
 ### `ctxDemo.js`
 
-**Live sketch: v0.2.14.** **Archive: v0.1.0** at `legacy/mongo-shell/src/ctxDemo.js` — that copy is the frozen sketch and still falls back to `isMaster()`. Do not edit the archive.
+**Live sketch: v0.2.15.** **Archive: v0.1.0** at `legacy/mongo-shell/src/ctxDemo.js` — that copy is the frozen sketch and still falls back to `isMaster()`. Do not edit the archive.
+
+**0.2.15:** sections 0–7 call mdblib `driverMongoClient`. The command does not add a primary read preference. A miss uses shell `runCommand`.
 
 The live file continues the sketch on the mongosh line. Sections 0–7 use a stand-in library. The driver client is `driverMongoClient` from `mdblib.js`. `hello()` only (SERVER-49989; replies differ). Sibling databases show the lexical-`db` trap and `mdblib.for(db)`. A targeted context is a `directConnection` client to one `hello.hosts` member (the primary, then each other host), not `connect(parent URI)`. Each facade reads its own snapshot under `Promise.all`. In those sections, `identity()`, `hello()`, `snapshot()`, and `scope()` await the driver client's `command()`. `snapshot()` stores the in-flight hello promise on a `WeakMap` before the await, so one hello per member can be in flight together. Shell `hello()` / `runCommand()` / `stats()` stay synchronous and do not overlap. Section 6 still awaits, and stores the resolved hello in one module-level slot. A module-level snapshot filled by the direct primary still returns that primary when asked for a secondary; a `WeakMap` keyed by `getMongo()` stores the secondary. `admin` on the primary client shares that snapshot, and `scope()` keeps `dbName`. A global `db` swap of those member handles collapses every reader onto the last member. Do not log the rebuilt URI. Each of those sections prints the use case, the restriction, and the values to read. Section 8 loads the real `mdblib.js` from `$MDBLIB`, `~/.mongodb`, or the working directory when `mdblib.for` is not already loaded. It prints pass or fail for `name`, `identity`, the lexical trap, a shared snapshot, `scope`, `serverVer`, `fCV`, `host`, `hostInfo`, `serverCmdLineOpts`, `serverStatus`, `isAtlasPlatform`, `pid`, `nonce`, `bsonMax`, `maxMessageSizeBytes`, `maxWriteBatchSize`, `isSharded`, `stats`, `collStats`, `databases`, `collections`, and `catalog` on the shell client (`parent` and `admin`). It does not throw. A missing file skips those checks. `mdblib` **2.11.0** binds `bsonMax`, `maxMessageSizeBytes`, and `maxWriteBatchSize`. Sibling calls share the three limits. A free `bsonLimits()` inside `const db = admin` still reads the shell client. `mdblib` **2.10.0** binds `pid` and `nonce`. Sibling calls share the process id and the nonce. A free `shellPid()` or `shellNonce()` inside `const db = admin` still reads the shell client. The pass line does not print either value. `mdblib` **2.9.0** binds `isAtlasPlatform`. Sibling calls share the platform. `isAtlasPlatform('sharedTier')` matches that platform. A free `isAtlasPlatform()` inside `const db = admin` still reads the shell client. `mdblib` **2.8.0** binds `serverStatus`. Sibling `serverStatus()` documents share `process`. A free `serverStatus()` inside `const db = admin` still reads the shell client. The pass line prints the process name and does not print the host. A denied pair still agrees. `mdblib` **2.7.0** binds `serverCmdLineOpts`. Sibling documents share `parsed.storage.dbPath`. A free `serverCmdLineOpts()` inside `const db = admin` still reads the shell client. The pass line does not print the path. A denied command still agrees when both sides return `unknown`. `mdblib` **2.6.0** binds `hostInfo`. Sibling `hostInfo()` documents share a hostname, and that hostname matches `host()`. A free `hostInfo()` inside `const db = admin` still reads the shell client. The pass line does not print the hostname. `mdblib` **2.5.0** binds `listCatalog` and `catalog`. `catalog` awaits `listCatalogSnapshot` on that client. Free `$listCatalog()` and `listCatalogSnapshot()` stay the shell session. Sibling catalogs match. A free `listCatalogSnapshot()` inside `const db = admin` still lists the shell client. Below 8.0 a non-legacy catalog includes `admin.system.version`. On 8.0 and later a collectionless `$listCatalog` may omit `system.*`, so that name check stays off. **0.2.8** keeps the local name checks and accepts a shared-tier hide. `collStats(system.version)` may return the server denial. `databases()` omits `admin`, `config`, and `local`. An empty `collections()` list on both databases does not fail the differ check. A local server still requires `admin` in `databases()` and `admin.system.version` from `collStats` and `collections()`. `mdblib` **2.4.0** binds `databases`, `collections`, and `isReplSet`. Free `getDBNames()` and `fetchCollectionInfos()` stay the shell session. `scope` is not stored on the snapshot. Shell `stats()` stays synchronous. This sketch's driver `command()` path stays in sections 0–7. Do not copy it into the library. See the scripting guide. Header tags this file as requiring this roadmap.
 
