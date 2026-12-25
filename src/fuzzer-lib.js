@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 /*
  *  Name: "fuzzer-lib.js"
+ *  Version: "1.0.0"
  *  Description: document generators loaded by fuzzer.js after mdblib.js
  *  Disclaimer: "https://raw.githubusercontent.com/tap1r/mongodb-scripts/master/DISCLAIMER.md"
  *  Authors: ["tap1r <luke.prochazka@gmail.com>"]
@@ -15,7 +16,8 @@
 
 if (typeof __fuzzerLib === 'undefined') (
    __fuzzerLib = {
-      "name": "fuzzer-lib.js"
+      "name": "fuzzer-lib.js",
+      "version": "1.0.0"
    });
 
 if (typeof idiomas === 'undefined') (

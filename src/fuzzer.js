@@ -52,7 +52,7 @@
    }
    let __comment = `#### Running script ${__script.name} v${__script.version}`;
    __comment += ` with ${__lib.name} v${__lib.version}`;
-   __comment += ` and ${__fuzzerLib.name}`;
+   __comment += ` and ${__fuzzerLib.name} v${__fuzzerLib.version}`;
    __comment += ` on shell v${version()}`;
    function isFuzzerCliFile() {
       /*
