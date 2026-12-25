@@ -244,7 +244,7 @@ Without your own `await`, a rewriter-unwrapped call already is the result, so `c
 
 On a mongosh cursor, `cursor.toArray()` is rewriter-unwrapped to an **array**. It looks synchronous and it **serialises** a pool: each call runs to completion before the next worker continues. `Promise.all` of shell `toArray()` does not overlap getMores.
 
-The Node driver cursor’s `cursor._cursor.toArray()` is a **native Promise**. That is what `mdblib.js` `$collStats` awaits so `mapPool` can overlap one-document drains. Unwrap a bare `Promise<cursor>` first (no `.close`), then call the driver method:
+The Node driver cursor’s `cursor._cursor.toArray()` is a **native Promise**. `drainAggCursor` uses it so `mapPool` can overlap the drain. Shell `aggregate()` in front of that drain still waits one turn. See [A marked shell call waits one event-loop turn](#a-marked-shell-call-waits-one-event-loop-turn). Unwrap a bare `Promise<cursor>` first (no `.close`), then call the driver method:
 
 ```javascript
 let cursor = namespace.aggregate(pipeline, opts);
@@ -259,6 +259,18 @@ if (docs && typeof docs.then === 'function') docs = await docs;
 ```
 
 A single sequential `aggregate(...).toArray()[0]` (`onlineDefrag.js` packed-temp WT) is fine. `indexCacheUtil.js` v1.0.0 drains `$listCatalog` and the `$collStats` pool with this driver Promise inside a local `mapPool`.
+
+### A marked shell call waits one event-loop turn
+
+`aggregate()`, `find()`, `toArray()`, and `runCommand()` are marked `@returnsPromise`. The decorator awaits the method, then awaits one `setImmediate` in `finally`. The rewriter awaits that marked promise (`Symbol.for('@@mongosh.syntheticPromise')`) before the next line. There is no decorator and no pragma that skips the mark. `--exposeAsyncRewriter` only adds `__asyncRewrite`.
+
+Shell `aggregate()` does not send `$collStats`, `$listCatalog`, or `$listClusterCatalog`. Mongosh runs the pipeline inside `aggregate()` only when a stage is `$out` or `$merge`. Those three calls build a cursor and return it. The round trip starts later, in `drainAggCursor`, on `cursor._cursor.toArray()`. The `setImmediate` sits in front of that native Promise. `find()` is the same shape: the marked call returns the cursor, and the query starts when the cursor is read.
+
+Idle, the open is about 0.1 ms. With a pool of commands already in flight it was about 2 ms (p50 1.9 ms, p95 3.0 ms) on mongosh 2.14.4, about 3 ms of phase time per batch of 8. A member with 264 fast collections is about 100 ms on that phase. One catalog listing does not show up. A `$collStats` that takes tens of milliseconds hides the same 3 ms.
+
+**Do** open a pooled aggregate with the driver cursor (`collection.aggregate()` or `db.aggregate()`) and pass the caller's `readPreference`. **Do** keep draining with `drainAggCursor`. `mdblib.js` 2.13.0 does that for `$collStats`, `$listCatalog`, and `$listClusterCatalog`. `promoteLongs` stays false, so a size above 2^53 stays a Long. A missing driver client uses shell `aggregate()`.
+
+`new Function` skips the rewriter on your own arithmetic. It does not remove this tick from a shell method. That escape hatch stays in [A tight loop pays for each function call](#a-tight-loop-pays-for-each-function-call).
 
 ### Sync shell calls do not overlap by themselves
 
@@ -530,6 +542,7 @@ child.close();
 | Gate coloured HUDs on TTY; strip ANSI in logs | Assume `console.clear` + colour is CI-safe |
 | `(await coll.deleteMany(…)).deletedCount` | `await coll.deleteMany(…).deletedCount` (field on the Promise) |
 | Overlap drains with `cursor._cursor.toArray()` | `Promise.all` of shell `cursor.toArray()` (rewriter returns an array; the pool serialises) |
+| Open a pooled aggregate with driver `aggregate()` | Shell `aggregate()` before that drain (one `setImmediate` per call) |
 | `await Promise.resolve()` between sync `adminCommand`s in a pool | Assume `Promise.all` of sync helpers overlaps I/O |
 | `p.finally(() => process.stdout.write(…))` | `p.finally(process.stdout.write(…))` (the write runs immediately) |
 | `db.adminCommand({ hello: 1 })` with no `maxAwaitTimeMS` | Awaitable hello (`topologyVersion` / `maxAwaitTimeMS`) on a quiet node |
